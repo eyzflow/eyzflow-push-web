@@ -1,0 +1,57 @@
+{
+  "name": "@eyzflow/push-web",
+  "version": "0.1.0",
+  "description": "Web push notifications for EYZFlow storefront websites: soft prompt, subscription, consent and a service worker.",
+  "license": "MIT",
+  "author": "EYZ Media",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eyzhub/eyzflow-push-web.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "unpkg": "./dist/eyzflow-push.min.js",
+  "jsdelivr": "./dist/eyzflow-push.min.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./eyzflow-push-sw.js": "./dist/eyzflow-push-sw.js",
+    "./eyzflow-push.min.js": "./dist/eyzflow-push.min.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.sw.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "verify:dist": "node scripts/verify-dist.mjs",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build && npm run verify:dist",
+    "example": "npm run build && node scripts/serve-example.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.3.0",
+    "globals": "^17.0.0",
+    "jsdom": "^26.1.0",
+    "typescript": "~6.0.2",
+    "typescript-eslint": "^8.59.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EYZFlow push example</title>
+    <style>
+      :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+      body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+      label { display: block; margin-block: 0.75rem 0.25rem; font-weight: 500; }
+      input { inline-size: 100%; min-inline-size: 0; box-sizing: border-box; padding: 0.4rem; font: inherit; }
+      .row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-block: 1rem; }
+      button { font: inherit; padding: 0.4rem 0.9rem; cursor: pointer; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 0.75rem; border: 1px solid #8884; border-radius: 8px; }
+    </style>
+  </head>
+  <body>
+    <h1>EYZFlow push example</h1>
+    <p>
+      Serve this folder with <code>npm run example</code> after <code>npm run build</code>, then open
+      <code>http://localhost:8080/</code>. Fill in a storefront id and a viewer access token from your storefront's
+      sign-in. The page serves <code>/eyzflow-push-sw.js</code> from its root, as your site must.
+    </p>
+
+    <form id="setup">
+      <label for="api">API base URL</label>
+      <input id="api" value="https://api.eyzflow.com" autocomplete="off" />
+      <label for="storefront">Storefront id</label>
+      <input id="storefront" autocomplete="off" required />
+      <label for="token">Viewer access token</label>
+      <input id="token" type="password" autocomplete="off" />
+      <div class="row"><button type="submit">Start</button></div>
+    </form>
+
+    <div class="row">
+      <button id="prompt" type="button">Show the soft prompt</button>
+      <button id="enable" type="button">Turn on notifications</button>
+      <button id="consent-yes" type="button">News and offers: yes</button>
+      <button id="consent-no" type="button">News and offers: no</button>
+      <button id="disable" type="button">Turn off</button>
+      <button id="signout" type="button">Sign out</button>
+      <button id="state" type="button">Refresh state</button>
+    </div>
+
+    <h2>State</h2>
+    <pre id="out" aria-live="polite">Not started.</pre>
+
+    <script src="/eyzflow-push.min.js"></script>
+    <script src="./example.js"></script>
+  </body>
+</html>

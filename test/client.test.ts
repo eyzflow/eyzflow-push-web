@@ -1,0 +1,491 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createEYZFlowPush } from "../src/index";
+import { EYZFlowPushClient, type EYZFlowPushOptions } from "../src/client";
+import { EYZFlowPushError } from "../src/errors";
+import { OPEN_MESSAGE, SUBSCRIPTION_CHANGE_MESSAGE } from "../src/messages";
+import { PROMPT_HOST_ID } from "../src/prompt";
+import { fakeBrowser } from "./fake-browser";
+import { json, mockFetch, type Call } from "./helpers";
+import { fakeKey } from "./helpers";
+
+const KEY_A = fakeKey(1);
+const KEY_B = fakeKey(2);
+
+/** A small stand-in for the backend. Like the real one, it keeps each viewer's row for this device apart. */
+function backend(options: { key?: string | null; status?: (call: Call) => Response | null } = {}) {
+  const viewers = new Map<string, { registered: boolean; optIn: boolean }>();
+  const rowOf = (auth: string | undefined) => {
+    const id = auth ?? "";
+    let row = viewers.get(id);
+    if (!row) {
+      row = { registered: false, optIn: false };
+      viewers.set(id, row);
+    }
+    return row;
+  };
+  const DEFAULT = "Bearer viewer-token";
+  // `state.registered` and `state.optIn` are the default viewer's row.
+  const state = {
+    key: options.key === undefined ? KEY_A : options.key,
+    get registered() {
+      return rowOf(DEFAULT).registered;
+    },
+    set registered(value: boolean) {
+      rowOf(DEFAULT).registered = value;
+    },
+    get optIn() {
+      return rowOf(DEFAULT).optIn;
+    },
+    set optIn(value: boolean) {
+      rowOf(DEFAULT).optIn = value;
+    },
+    viewer: (token: string) => rowOf(`Bearer ${token}`),
+  };
+  const mock = mockFetch((call) => {
+    const forced = options.status?.(call);
+    if (forced) return forced;
+    const path = new URL(call.url).pathname;
+    if (path.endsWith("/push-config")) return json(200, { web_push_public_key: state.key, fcm_enabled: false });
+    const row = rowOf(call.headers.Authorization);
+    if (path.endsWith("/push-token/consent")) {
+      if (!row.registered) return json(404, { code: "no_push_token", message: "Register one first." });
+      row.optIn = (call.body as { marketing_opt_in: boolean }).marketing_opt_in;
+      return json(200, { registered: true, marketing_opt_in: row.optIn });
+    }
+    if (path.endsWith("/push-token")) {
+      if (call.method === "PUT") {
+        const body = call.body as { marketing_opt_in?: boolean };
+        if (!row.registered) row.optIn = false;
+        if (typeof body.marketing_opt_in === "boolean") row.optIn = body.marketing_opt_in;
+        // The subscription moves to this viewer: the others lose this device.
+        for (const other of viewers.values()) if (other !== row) other.registered = false;
+        row.registered = true;
+        return json(200, { registered: true, marketing_opt_in: row.optIn });
+      }
+      if (call.method === "DELETE") {
+        row.registered = false;
+        row.optIn = false;
+        return new Response(null, { status: 204 });
+      }
+      return json(200, { registered: row.registered, marketing_opt_in: row.optIn });
+    }
+    return json(404, {});
+  });
+  return { state, ...mock };
+}
+
+function puts(calls: Call[]) {
+  return calls.filter((c) => c.method === "PUT" && c.url.endsWith("/push-token"));
+}
+
+function setup(
+  options: Partial<EYZFlowPushOptions> = {},
+  browserOptions: Parameters<typeof fakeBrowser>[0] = {},
+  backendOptions: Parameters<typeof backend>[0] = {},
+) {
+  const browser = fakeBrowser(browserOptions);
+  const server = backend(backendOptions);
+  browser.env.fetch = server.fetch;
+  let token: string | null = "viewer-token";
+  const client = new EYZFlowPushClient(
+    { storefrontId: "sf-1", apiBaseUrl: "https://api.test", accessToken: async () => token, prompt: { auto: false }, ...options },
+    browser.env,
+  );
+  return {
+    client,
+    browser,
+    server,
+    signOut: () => {
+      token = null;
+    },
+    setToken: (value: string) => {
+      token = value;
+    },
+  };
+}
+
+afterEach(() => {
+  document.body.innerHTML = "";
+  vi.useRealTimers();
+});
+
+describe("enable", () => {
+  it("asks the browser in the same turn as the click, before any request", () => {
+    const { client, browser, server } = setup();
+    void client.enable();
+    expect(browser.notification.requestPermission).toHaveBeenCalledTimes(1);
+    expect(server.calls).toHaveLength(0);
+  });
+
+  it("subscribes with the storefront key and registers the subscription", async () => {
+    const { client, browser, server } = setup({ locale: "de" });
+    const state = await client.enable();
+    expect(browser.serviceWorker.register).toHaveBeenCalledWith("/eyzflow-push-sw.js", { scope: "/" });
+    const subscribeArgs = browser.pushManager.subscribe.mock.calls[0][0] as unknown as { userVisibleOnly: boolean; applicationServerKey: Uint8Array };
+    expect(subscribeArgs.userVisibleOnly).toBe(true);
+    expect(subscribeArgs.applicationServerKey).toBeInstanceOf(Uint8Array);
+    expect(subscribeArgs.applicationServerKey).toHaveLength(65);
+    const [put] = puts(server.calls);
+    expect(put.headers["x-device-id"]).toBe("device-1");
+    expect(put.body).toEqual({
+      provider: "web_push",
+      subscription: { endpoint: browser.pushManager.current?.endpoint, keys: { p256dh: `p256dh-${browser.pushManager.current?.endpoint}`, auth: "auth-secret" } },
+      locale: "de",
+      platform: "web",
+    });
+    expect(state).toMatchObject({ supported: true, permission: "granted", subscribed: true, registered: true, marketingOptIn: false, configured: true });
+  });
+
+  it("sends the consent answer when given", async () => {
+    const { client, server } = setup();
+    await client.enable({ marketingOptIn: true });
+    expect(puts(server.calls)[0].body).toMatchObject({ marketing_opt_in: true });
+  });
+
+  it("stops when the viewer blocks or closes the browser prompt", async () => {
+    const denied = setup({}, { answer: "denied" });
+    await expect(denied.client.enable()).rejects.toMatchObject({ code: "permission_denied" });
+    const closed = setup({}, { answer: "default" });
+    await expect(closed.client.enable()).rejects.toMatchObject({ code: "permission_dismissed" });
+    expect(denied.browser.pushManager.subscribe).not.toHaveBeenCalled();
+    expect(denied.server.calls).toHaveLength(0);
+  });
+
+  it("registers nothing without an access token", async () => {
+    const { client, browser, server, signOut } = setup();
+    signOut();
+    await expect(client.enable()).rejects.toMatchObject({ code: "not_signed_in" });
+    expect(browser.pushManager.subscribe).not.toHaveBeenCalled();
+    expect(server.calls).toHaveLength(0);
+  });
+
+  it("reports a storefront without Web Push", async () => {
+    const { client, browser } = setup({}, {}, { key: null });
+    await expect(client.enable()).rejects.toMatchObject({ code: "push_not_configured" });
+    expect(browser.pushManager.subscribe).not.toHaveBeenCalled();
+  });
+
+  it("refuses in an unsupported browser", async () => {
+    const browser = fakeBrowser();
+    browser.env.support = { supported: false, reason: "ios_needs_home_screen", ios: true };
+    const client = new EYZFlowPushClient({ storefrontId: "sf-1", accessToken: () => "t" }, browser.env);
+    await expect(client.enable()).rejects.toMatchObject({ code: "unsupported" });
+    expect(browser.notification.requestPermission).not.toHaveBeenCalled();
+    await expect(client.getState()).resolves.toMatchObject({ supported: false, unsupportedReason: "ios_needs_home_screen", permission: "unsupported" });
+  });
+});
+
+describe("sync", () => {
+  it("does not register again when nothing changed", async () => {
+    const { client, server } = setup();
+    await client.enable();
+    await client.sync();
+    await client.sync();
+    expect(puts(server.calls)).toHaveLength(1);
+  });
+
+  it("registers again when the subscription rotated", async () => {
+    const { client, browser, server } = setup();
+    await client.enable();
+    const first = browser.pushManager.current?.endpoint;
+    // The browser replaced the subscription (pushsubscriptionchange).
+    browser.pushManager.current = null;
+    await client.sync();
+    const registered = puts(server.calls);
+    expect(registered).toHaveLength(2);
+    expect((registered[1].body as { subscription: { endpoint: string } }).subscription.endpoint).not.toBe(first);
+    expect("marketing_opt_in" in (registered[1].body as object)).toBe(false);
+  });
+
+  it("subscribes again when the storefront's VAPID key changed", async () => {
+    const { client, browser, server } = setup();
+    await client.enable();
+    const old = browser.pushManager.current;
+    server.state.key = KEY_B;
+    // A new page load: a new client reads the new key.
+    const next = new EYZFlowPushClient({ storefrontId: "sf-1", apiBaseUrl: "https://api.test", accessToken: () => "viewer-token", prompt: false }, browser.env);
+    await next.start();
+    expect(old?.unsubscribe).toHaveBeenCalled();
+    expect(browser.pushManager.subscribe).toHaveBeenCalledTimes(2);
+    expect(browser.pushManager.current).not.toBe(old);
+    expect(puts(server.calls)).toHaveLength(2);
+    expect(browser.storage.data["eyzflow.push.sf-1.vapidKey"]).toBe(KEY_B);
+  });
+
+  it("keeps a subscription made with the same key", async () => {
+    const { client, browser } = setup();
+    await client.enable();
+    const sub = browser.pushManager.current;
+    await client.sync({ force: true });
+    expect(sub?.unsubscribe).not.toHaveBeenCalled();
+    expect(browser.pushManager.subscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers after a sign-in with force", async () => {
+    const { client, server } = setup();
+    await client.enable();
+    await client.sync({ force: true });
+    expect(puts(server.calls)).toHaveLength(2);
+  });
+
+  it("registers a different viewer on the same subscription without force (no signOut in between)", async () => {
+    const { client, server, setToken } = setup({}, { permission: "granted" });
+    await client.enable({ marketingOptIn: true });
+    expect(puts(server.calls)).toHaveLength(1);
+    // Viewer A's session ends without signOut(); viewer B signs in on the same browser.
+    setToken("viewer-b");
+    const state = await client.sync();
+    const registered = puts(server.calls);
+    expect(registered).toHaveLength(2);
+    expect(registered[1].headers.Authorization).toBe("Bearer viewer-b");
+    // B does not inherit A's consent.
+    expect("marketing_opt_in" in (registered[1].body as object)).toBe(false);
+    expect(server.state.viewer("viewer-b")).toEqual({ registered: true, optIn: false });
+    expect(state).toMatchObject({ registered: true, marketingOptIn: false });
+    // Nothing changed since: no more registering.
+    await client.sync();
+    expect(puts(server.calls)).toHaveLength(2);
+  });
+
+  it("registers again without force when the backend no longer has this device", async () => {
+    const { client, server } = setup({}, { permission: "granted" });
+    await client.start();
+    expect(puts(server.calls)).toHaveLength(1);
+    // The backend dropped the row (e.g. trimmed to the viewer's newest devices).
+    server.state.registered = false;
+    const state = await client.sync();
+    expect(puts(server.calls)).toHaveLength(2);
+    expect(state.registered).toBe(true);
+  });
+
+  it("does not loop when the backend keeps saying not registered", async () => {
+    const { client, server } = setup(
+      {},
+      { permission: "granted" },
+      { status: (call) => (call.method === "GET" && call.url.endsWith("/push-token") ? json(200, { registered: false, marketing_opt_in: false }) : null) },
+    );
+    await client.start();
+    const before = puts(server.calls).length;
+    // One register per sync, never a loop inside one call.
+    await client.sync();
+    expect(puts(server.calls).length - before).toBe(1);
+    await client.sync();
+    expect(puts(server.calls).length - before).toBe(2);
+  });
+
+  it("reports a refused token on the backend check and registers nothing", async () => {
+    let refuse = false;
+    const { client, server } = setup(
+      {},
+      { permission: "granted" },
+      { status: (call) => (refuse && call.url.includes("/push-token") ? json(401, { message: "Unauthorized" }) : null) },
+    );
+    await client.start();
+    const before = puts(server.calls).length;
+    refuse = true;
+    await expect(client.sync()).rejects.toMatchObject({ code: "auth", status: 401 });
+    expect(puts(server.calls).length).toBe(before);
+  });
+
+  it("does nothing while signed out", async () => {
+    const { client, server, signOut } = setup({}, { permission: "granted" });
+    signOut();
+    const state = await client.sync({ force: true });
+    expect(server.calls.filter((c) => c.url.includes("push-token"))).toHaveLength(0);
+    expect(state.signedIn).toBe(false);
+  });
+
+  it("start() syncs a granted permission and re-registers a rotated subscription", async () => {
+    const { client, browser, server } = setup({}, { permission: "granted" });
+    await client.start();
+    expect(puts(server.calls)).toHaveLength(1);
+    browser.post({ type: SUBSCRIPTION_CHANGE_MESSAGE });
+    browser.pushManager.current = null;
+    await client.sync();
+    expect(puts(server.calls)).toHaveLength(2);
+  });
+
+  it("reports a 401 once and does not retry", async () => {
+    const onError = vi.fn();
+    const { client, server } = setup(
+      { onError },
+      { permission: "granted" },
+      { status: (call) => (call.url.includes("push-token") ? json(401, { message: "Unauthorized" }) : null) },
+    );
+    await client.start();
+    const authCalls = server.calls.filter((c) => c.url.includes("push-token"));
+    // One PUT from the sync, one GET from the state the start returns; nothing repeated.
+    expect(authCalls.map((c) => c.method)).toEqual(["PUT", "GET"]);
+    expect(onError).toHaveBeenCalled();
+    expect(onError.mock.calls.every(([e]) => e instanceof EYZFlowPushError && e.code === "auth")).toBe(true);
+  });
+});
+
+describe("consent", () => {
+  it("sends the answer", async () => {
+    const { client, server } = setup();
+    await client.enable();
+    const state = await client.setConsent(true);
+    expect(server.calls.at(-2)).toMatchObject({ method: "PUT", body: { marketing_opt_in: true } });
+    expect(state.marketingOptIn).toBe(true);
+    await client.setConsent(false);
+    expect(server.state.optIn).toBe(false);
+  });
+
+  it("registers first on 404 no_push_token when permission is granted", async () => {
+    const { client, browser, server } = setup({}, { permission: "granted" });
+    const state = await client.setConsent(true);
+    expect(browser.pushManager.subscribe).toHaveBeenCalled();
+    expect(puts(server.calls)[0].body).toMatchObject({ marketing_opt_in: true });
+    expect(state).toMatchObject({ registered: true, marketingOptIn: true });
+  });
+
+  it("passes no_push_token on without permission", async () => {
+    const { client } = setup();
+    await expect(client.setConsent(true)).rejects.toMatchObject({ code: "no_push_token", status: 404 });
+  });
+});
+
+describe("disable and sign-out", () => {
+  it("disable unsubscribes and deletes the token", async () => {
+    const { client, browser, server } = setup();
+    await client.enable();
+    const sub = browser.pushManager.current;
+    const state = await client.disable();
+    expect(sub?.unsubscribe).toHaveBeenCalled();
+    expect(server.calls.some((c) => c.method === "DELETE")).toBe(true);
+    expect(state).toMatchObject({ subscribed: false, registered: false });
+  });
+
+  it("signOut deletes the token, keeps the browser subscription, and the next sync registers again", async () => {
+    const { client, browser, server } = setup();
+    await client.enable();
+    const sub = browser.pushManager.current;
+    await client.signOut();
+    expect(server.calls.at(-1)).toMatchObject({ method: "DELETE" });
+    expect(sub?.unsubscribe).not.toHaveBeenCalled();
+    await client.sync();
+    expect(puts(server.calls)).toHaveLength(2);
+  });
+});
+
+describe("soft prompt", () => {
+  it("shows, and Allow asks the browser from the click", async () => {
+    const { client, browser, server } = setup({ prompt: {} });
+    await expect(client.showPrompt()).resolves.toBe(true);
+    const allow = document.getElementById(PROMPT_HOST_ID)?.shadowRoot?.querySelector(".allow") as HTMLButtonElement;
+    allow.click();
+    expect(browser.notification.requestPermission).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    // The prompt asked the marketing question, so Allow is a yes to it.
+    expect(puts(server.calls)[0].body).toMatchObject({ marketing_opt_in: true });
+  });
+
+  it("leaves consent alone when the prompt does not ask it", async () => {
+    const { client, server } = setup({ prompt: { asksConsent: false } });
+    await client.showPrompt();
+    (document.getElementById(PROMPT_HOST_ID)?.shadowRoot?.querySelector(".allow") as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    expect("marketing_opt_in" in (puts(server.calls)[0].body as object)).toBe(false);
+  });
+
+  it("Not now hides it for the snooze days", async () => {
+    const { client, browser } = setup({ prompt: { snoozeDays: 7 } });
+    await client.showPrompt();
+    (document.getElementById(PROMPT_HOST_ID)?.shadowRoot?.querySelector(".later") as HTMLButtonElement).click();
+    expect(browser.notification.requestPermission).not.toHaveBeenCalled();
+    await expect(client.showPrompt()).resolves.toBe(false);
+    browser.advance(6 * 24 * 60 * 60 * 1000);
+    await expect(client.showPrompt()).resolves.toBe(false);
+    await expect(client.showPrompt({ force: true })).resolves.toBe(true);
+    document.body.innerHTML = "";
+    const fresh = new EYZFlowPushClient(client.options, browser.env);
+    browser.advance(2 * 24 * 60 * 60 * 1000);
+    await expect(fresh.showPrompt()).resolves.toBe(true);
+  });
+
+  it("never shows when permission is denied, granted, signed out, off or not set up", async () => {
+    await expect(setup({ prompt: {} }, { permission: "denied" }).client.showPrompt({ force: true })).resolves.toBe(false);
+    await expect(setup({ prompt: {} }, { permission: "granted" }).client.showPrompt()).resolves.toBe(false);
+    const signedOut = setup({ prompt: {} });
+    signedOut.signOut();
+    await expect(signedOut.client.showPrompt()).resolves.toBe(false);
+    await expect(setup({ prompt: false }).client.showPrompt()).resolves.toBe(false);
+    await expect(setup({ prompt: {} }, {}, { key: null }).client.showPrompt()).resolves.toBe(false);
+    expect(document.getElementById(PROMPT_HOST_ID)).toBeNull();
+  });
+
+  it("appears by itself after the delay", async () => {
+    vi.useFakeTimers();
+    const { client } = setup({ prompt: { delayMs: 1000 } });
+    await client.start();
+    expect(document.getElementById(PROMPT_HOST_ID)).toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(document.getElementById(PROMPT_HOST_ID)).not.toBeNull();
+    client.destroy();
+    expect(document.getElementById(PROMPT_HOST_ID)).toBeNull();
+  });
+});
+
+describe("notification clicks", () => {
+  it("calls onOpen with the campaign and link from the service worker", async () => {
+    const onOpen = vi.fn();
+    const { client, browser } = setup({ onOpen });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-1", link: "https://shop.test/title/1", data: { campaign_id: "c-1", link: "https://shop.test/title/1" } });
+    browser.post({ type: "something-else" });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onOpen).toHaveBeenCalledWith({ campaignId: "c-1", link: "https://shop.test/title/1", data: { campaign_id: "c-1", link: "https://shop.test/title/1" } });
+    client.destroy();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-2", link: null, data: {} });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("gets the click that opened the page (cold start): start() says ready and onOpen runs once", async () => {
+    const onOpen = vi.fn();
+    const { client, browser } = setup({ onOpen }, { permission: "granted", controlled: true });
+    const open = { type: OPEN_MESSAGE, campaignId: "c-9", link: "https://shop.test/t/9", data: { campaign_id: "c-9", link: "https://shop.test/t/9" } };
+    browser.worker.pendingOpen = open;
+    await client.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(browser.worker.received).toEqual([{ type: "eyzflow-push:ready" }]);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onOpen).toHaveBeenCalledWith({ campaignId: "c-9", link: "https://shop.test/t/9", data: open.data });
+    client.destroy();
+  });
+
+  it("says ready to the registration's worker when the page has no controller yet", async () => {
+    const onOpen = vi.fn();
+    const { client, browser } = setup({ onOpen });
+    browser.preRegister();
+    browser.worker.pendingOpen = { type: OPEN_MESSAGE, campaignId: "c-10", link: null, data: { campaign_id: "c-10", link: "" } };
+    await client.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(browser.worker.received).toEqual([{ type: "eyzflow-push:ready" }]);
+    expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ campaignId: "c-10" }));
+    client.destroy();
+  });
+});
+
+describe("EYZFlowPush", () => {
+  it("needs init first and checks its options", async () => {
+    const push = createEYZFlowPush(fakeBrowser().env);
+    await expect(push.getState()).rejects.toMatchObject({ code: "not_initialized" });
+    await expect(push.init({} as EYZFlowPushOptions)).rejects.toMatchObject({ code: "not_initialized" });
+    expect(push.version).toBe("0.1.0");
+  });
+
+  it("works end to end through the singleton API", async () => {
+    const browser = fakeBrowser();
+    const server = backend();
+    browser.env.fetch = server.fetch;
+    const push = createEYZFlowPush(browser.env);
+    const initial = await push.init({ storefrontId: "sf-1", accessToken: () => "viewer-token", prompt: false });
+    expect(initial).toMatchObject({ supported: true, permission: "default", subscribed: false, registered: false });
+    await push.enable({ marketingOptIn: false });
+    await expect(push.getState()).resolves.toMatchObject({ subscribed: true, registered: true, marketingOptIn: false });
+    await push.setConsent(true);
+    await expect(push.disable()).resolves.toMatchObject({ subscribed: false, registered: false });
+    expect(push.isSupported().supported).toBe(true);
+  });
+});
