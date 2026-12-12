@@ -6,7 +6,7 @@
   "author": "EYZ Media",
   "repository": {
     "type": "git",
-    "url": "https://github.com/eyzhub/eyzflow-push-web.git"
+    "url": "https://github.com/eyzflow/eyzflow-push-web.git"
   },
   "type": "module",
   "sideEffects": false,
