@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-12)
 
 First version.
 
@@ -18,3 +18,5 @@ First version.
   in a page the click opened when no page of the site was open.
 - ESM build with type declarations, and a minified script-tag build that defines `window.EYZFlowPush`.
 - `prepare` builds `dist/`, so installing from git gives a working package.
+- Released on GitHub with `eyzflow-push.min.js` and `eyzflow-push-sw.js`; the script-tag build is served by jsDelivr
+  from the `v0.1.0` tag. Not on npm yet.
