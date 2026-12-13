@@ -4,10 +4,13 @@ import { defaultStorage, getDeviceId, type KeyValueStore } from "./device-id";
 import { EYZFlowPushError } from "./errors";
 import { READY_MESSAGE, isOpenMessage, isSubscriptionChangeMessage, pushRefFrom, readOpenParams, type PushOpenEvent } from "./messages";
 import { OpenReporter } from "./opens";
-import { showSoftPrompt, type PromptOptions, type SoftPrompt } from "./prompt";
+import { showSoftPrompt, type PromptOptions, type SoftPromptHandlers } from "./prompt";
+import { resolvePrompt, type DashboardPrompt, type PromptBlock, type ResolvedPrompt } from "./prompt-settings";
 import { detectSupport, type SupportInfo, type UnsupportedReason } from "./support";
 
 export const DEFAULT_SERVICE_WORKER_PATH = "/eyzflow-push-sw.js";
+/** The query parameter of a dashboard preview link: `?eyzflow_prompt_preview=<token>`. */
+export const PROMPT_PREVIEW_PARAM = "eyzflow_prompt_preview";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface EYZFlowPushOptions {
@@ -35,9 +38,38 @@ export interface EYZFlowPushOptions {
   onOpen?: (event: PushOpenEvent) => void;
   /** Something went wrong in the background (an automatic sync, the prompt). Calls you make reject instead. */
   onError?: (error: EYZFlowPushError) => void;
-  /** The soft prompt. false turns it off. */
+  /**
+   * The soft prompt. Options given here win over the storefront's prompt settings in the dashboard, which win over
+   * the defaults. false turns it off.
+   */
   prompt?: PromptOptions | false;
+  /**
+   * Draws the prompt as your own content block when the dashboard's style is "Custom block". Return false (or
+   * throw) to get the standard popup instead; return a function to have it called when the prompt closes. Without
+   * it, the standard popup is shown.
+   */
+  renderPrompt?: (context: PromptRenderContext) => PromptRenderResult;
 }
+
+/** What `renderPrompt` gets. */
+export interface PromptRenderContext {
+  /** The content block chosen in the dashboard, with its texts and pictures per locale. */
+  block: PromptBlock;
+  /** The page's language, e.g. "de" or "de-AT": pick the block's content for it. */
+  locale: string;
+  /**
+   * Call it straight from the click on your "Allow" button: asks the browser for permission, subscribes, registers
+   * and records consent when the dashboard says the prompt asks it. Then closes the block.
+   */
+  allow: () => void;
+  /** Call it for "Not now": keeps the prompt away for the dashboard's snooze days, then closes the block. */
+  later: () => void;
+  /** A dashboard preview link opened the page: allow() and later() only close the block. */
+  preview: boolean;
+}
+
+/** false: draw the standard popup instead. A function: called when the prompt closes. Anything else: drawn. */
+export type PromptRenderResult = boolean | void | (() => void);
 
 export interface EYZFlowPushState {
   supported: boolean;
@@ -103,8 +135,10 @@ export class EYZFlowPushClient {
   private readonly api: PushApiClient;
   private config: Promise<PushConfig> | null = null;
   private registration: Promise<ServiceWorkerRegistration> | null = null;
-  private prompt: SoftPrompt | null = null;
+  private prompt: { close: () => void } | null = null;
   private promptTimer: number | null = null;
+  private previewing = false;
+  private destroyed = false;
   private lastState: ViewerPushState | null = null;
   private queue: Promise<void> = Promise.resolve();
   private readonly removeListeners: Array<() => void> = [];
@@ -143,16 +177,19 @@ export class EYZFlowPushClient {
   async start(): Promise<EYZFlowPushState> {
     this.takeOpenFromAddress();
     void this.opens.flush();
+    const previewToken = this.previewToken();
+    if (previewToken) void this.startPreview(previewToken).catch((error) => this.report(error));
     if (this.support.supported) {
       this.listen();
       if (this.permission() === "granted") await this.sync().catch((error) => this.report(error));
-      else this.planPrompt();
+      else if (!previewToken) void this.planPrompt().catch((error) => this.report(error));
     }
     return this.getState();
   }
 
   /** Stops listening and closes the prompt. */
   destroy(): void {
+    this.destroyed = true;
     this.cancelPrompt();
     this.opens.stop();
     while (this.removeListeners.length) this.removeListeners.pop()?.();
@@ -282,11 +319,12 @@ export class EYZFlowPushClient {
 
   /**
    * Shows the soft prompt if it makes sense now: supported, permission not asked yet, a viewer signed in and the
-   * storefront set up. Respects "Not now" unless `force`. Resolves whether it was shown.
+   * storefront set up. Respects "Not now" unless `force`. Uses the dashboard's texts, colours and style. Resolves
+   * whether it was shown.
    */
   async showPrompt(options: { force?: boolean } = {}): Promise<boolean> {
     const promptOptions = this.options.prompt;
-    if (promptOptions === false || this.prompt) return false;
+    if (promptOptions === false || this.prompt || this.previewing) return false;
     if (!this.support.supported || this.permission() !== "default") return false;
     if (!options.force && this.snoozed()) return false;
     if (!(await this.api.hasAccessToken())) return false;
@@ -296,33 +334,155 @@ export class EYZFlowPushClient {
     });
     if (!config?.web_push_public_key) return false;
     const doc = this.env.window?.document;
-    if (!doc || this.prompt || this.permission() !== "default") return false;
-    const settings = promptOptions ?? {};
-    this.prompt = showSoftPrompt(doc, settings, {
-      onAllow: () => {
-        this.prompt = null;
-        this.enable({ marketingOptIn: settings.asksConsent === false ? undefined : true }).catch((error) => {
-          if (error instanceof EYZFlowPushError && error.code === "permission_dismissed") this.snooze();
-          this.report(error);
-        });
-      },
-      onLater: () => {
-        this.prompt = null;
-        this.snooze();
-      },
-    });
+    if (!doc || this.prompt || this.previewing || this.destroyed || this.permission() !== "default") return false;
+    this.present(doc, this.resolve(config.prompt_by_platform?.web ?? null), false);
     return true;
   }
 
-  private planPrompt(): void {
-    const settings = this.options.prompt;
-    if (settings === false || settings?.auto === false || this.permission() !== "default") return;
-    const delay = Math.max(0, settings?.delayMs ?? 3000);
+  /**
+   * Tells the library an app moment happened, e.g. "first_play". When the prompt's trigger is "moment" with this
+   * name, shows the prompt as showPrompt() would. Resolves whether it was shown.
+   */
+  async promptMoment(name: string): Promise<boolean> {
+    if (typeof name !== "string" || !name.trim() || this.options.prompt === false || this.previewing) return false;
+    if (!this.support.supported || this.permission() !== "default") return false;
+    const config = await this.getConfig().catch(() => null);
+    const settings = this.resolve(config?.prompt_by_platform?.web ?? null);
+    if (!settings.automatic || settings.trigger !== "moment" || settings.moment !== name.trim()) return false;
+    return this.showPrompt();
+  }
+
+  /** The prompt as code options, these dashboard settings and the defaults make it. */
+  private resolve(dashboard: DashboardPrompt | null): ResolvedPrompt {
+    const prompt = this.options.prompt;
+    return resolvePrompt(prompt === false ? undefined : prompt, dashboard, this.promptLocale());
+  }
+
+  /** The prompt's language: the `locale` option, else the page's lang, else the browser's. */
+  private promptLocale(): string {
+    if (this.options.locale) return this.options.locale;
+    const lang = this.env.window?.document?.documentElement?.lang;
+    if (lang) return lang;
+    return this.env.navigator?.language || "en";
+  }
+
+  /** Plans the automatic prompt from the code options and the dashboard settings. */
+  private async planPrompt(): Promise<void> {
+    if (this.options.prompt === false || this.permission() !== "default") return;
+    const startedAt = this.env.now();
+    // Without push-config the code options and defaults still apply; showPrompt then reports the failure.
+    const config = await this.getConfig().catch(() => null);
+    if (this.destroyed || this.previewing) return;
+    const settings = this.resolve(config?.prompt_by_platform?.web ?? null);
+    if (!settings.automatic || settings.trigger !== "delay") return;
+    // The delay counts from init, not from when push-config arrived.
+    const delay = Math.max(0, settings.delayMs - Math.max(0, this.env.now() - startedAt));
     const run = () => {
       this.promptTimer = null;
       void this.showPrompt().catch((error) => this.report(error));
     };
     this.promptTimer = this.env.window ? this.env.window.setTimeout(run, delay) : (setTimeout(run, delay) as unknown as number);
+  }
+
+  /** The token of a dashboard preview link in the page's address, if any. */
+  private previewToken(): string | null {
+    const href = this.env.window?.location?.href;
+    if (!href) return null;
+    try {
+      const token = new URL(href).searchParams.get(PROMPT_PREVIEW_PARAM);
+      return token && token.trim() ? token.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A preview link: shows the draft at once, whatever the sign-in, permission or "Not now". Its buttons only close
+   * it. A wrong or expired token shows nothing.
+   */
+  private async startPreview(token: string): Promise<void> {
+    if (this.options.prompt === false) return;
+    const preview = await this.api.getPromptPreview(token);
+    const doc = this.env.window?.document;
+    if (!preview || !doc || this.destroyed) return;
+    this.previewing = true;
+    this.cancelPrompt();
+    this.present(doc, this.resolve(preview.prompt_by_platform?.web ?? null), true);
+  }
+
+  /** Draws the prompt: the site's block when the style says so and it draws one, else the standard popup. */
+  private present(doc: Document, settings: ResolvedPrompt, preview: boolean): void {
+    const handlers: SoftPromptHandlers = preview
+      ? {
+          onAllow: () => {
+            this.prompt = null;
+          },
+          onLater: () => {
+            this.prompt = null;
+          },
+        }
+      : {
+          onAllow: () => {
+            this.prompt = null;
+            this.enable({ marketingOptIn: settings.asksConsent ? true : undefined }).catch((error) => {
+              if (error instanceof EYZFlowPushError && error.code === "permission_dismissed") this.snooze(settings.snoozeDays);
+              this.report(error);
+            });
+          },
+          onLater: () => {
+            this.prompt = null;
+            this.snooze(settings.snoozeDays);
+          },
+        };
+    if (settings.style === "block" && settings.block && this.options.renderPrompt && this.renderBlock(settings.block, handlers, preview)) return;
+    this.prompt = showSoftPrompt(doc, { texts: settings.texts, colors: settings.colors, position: settings.position }, handlers);
+  }
+
+  /** Hands the block to the site's renderPrompt. False when it declined or failed, so the popup is drawn instead. */
+  private renderBlock(block: PromptBlock, handlers: SoftPromptHandlers, preview: boolean): boolean {
+    let done = false;
+    let cleanup: (() => void) | null = null;
+    const runCleanup = () => {
+      try {
+        cleanup?.();
+      } catch (error) {
+        this.report(error);
+      }
+    };
+    const marker = {
+      close: () => {
+        if (done) return;
+        done = true;
+        runCleanup();
+      },
+    };
+    const answer = (handler: () => void) => () => {
+      if (done || this.prompt !== marker) return;
+      done = true;
+      // allow() runs inside the site's click: the handler asks the browser before anything else happens.
+      handler();
+      if (this.prompt === marker) this.prompt = null;
+      runCleanup();
+    };
+    this.prompt = marker;
+    let result: PromptRenderResult;
+    try {
+      result = this.options.renderPrompt?.({ block, locale: this.promptLocale(), allow: answer(handlers.onAllow), later: answer(handlers.onLater), preview });
+    } catch (error) {
+      this.report(error);
+      result = false;
+    }
+    if (result === false) {
+      done = true;
+      if (this.prompt === marker) this.prompt = null;
+      return false;
+    }
+    if (typeof result === "function") {
+      cleanup = result;
+      // The viewer may have answered while it was drawn.
+      if (done) runCleanup();
+    }
+    return true;
   }
 
   private cancelPrompt(): void {
@@ -361,9 +521,7 @@ export class EYZFlowPushClient {
     return Number.isFinite(until) && until > this.env.now();
   }
 
-  private snooze(): void {
-    const settings = this.options.prompt === false ? undefined : this.options.prompt;
-    const days = settings?.snoozeDays ?? 30;
+  private snooze(days: number): void {
     this.write("snoozedUntil", String(this.env.now() + days * DAY_MS));
   }
 

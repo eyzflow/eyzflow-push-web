@@ -22,21 +22,39 @@ export interface PromptColors {
   darkBorder: string;
 }
 
+/** Where the prompt slides in. */
+export type PromptPosition = "bottom-right" | "bottom-left" | "top-right" | "top-left" | "bottom" | "top";
+
+/**
+ * The soft prompt, set in code. Every option left out comes from the storefront's prompt settings in the EYZFlow
+ * dashboard, and without those from the built-in defaults.
+ */
 export interface PromptOptions {
-  /** Show the prompt by itself after init (default true). Else call EYZFlowPush.showPrompt() when it suits. */
+  /**
+   * Show the prompt by itself (default: the dashboard's on/off, else true). false: only when you call
+   * EYZFlowPush.showPrompt().
+   */
   auto?: boolean;
-  /** Wait this long after init before the automatic prompt (default 3000 ms). */
+  /**
+   * When the automatic prompt appears: "delay" after `delayMs`, "moment" when you call
+   * EYZFlowPush.promptMoment(name) with the matching `moment`, "manual" only from showPrompt(). Default: the
+   * dashboard's choice, else "delay".
+   */
+  trigger?: "delay" | "moment" | "manual";
+  /** Wait this long after init before the automatic prompt (default: the dashboard's seconds, else 3000 ms). */
   delayMs?: number;
-  /** After "Not now", do not show the prompt again for this many days (default 30). */
+  /** The app moment that shows the prompt when `trigger` is "moment", e.g. "first_play". */
+  moment?: string;
+  /** After "Not now", do not show the prompt again for this many days (default: the dashboard's days, else 30). */
   snoozeDays?: number;
   /**
    * The prompt asks the marketing question ("Get news and offers as notifications?"), so "Allow" also records the
-   * viewer's yes to campaigns (default true). Set false when your texts ask only about notifications; then call
+   * viewer's yes to campaigns (default: the dashboard's switch, else true). Set false when your texts ask only about notifications; then call
    * setConsent() after your own consent question.
    */
   asksConsent?: boolean;
-  /** Where it slides in (default "bottom-right"). */
-  position?: "bottom-right" | "bottom-left" | "top-right" | "top-left" | "bottom" | "top";
+  /** Where it slides in (default: the dashboard's position, else "bottom-right"). */
+  position?: PromptPosition;
   texts?: Partial<PromptTexts>;
   colors?: Partial<PromptColors>;
 }
@@ -77,24 +95,45 @@ export interface SoftPrompt {
 
 export const PROMPT_HOST_ID = "eyzflow-push-prompt";
 
-function css(colors: PromptColors, position: NonNullable<PromptOptions["position"]>): string {
+/** How the prompt's markup is placed: fixed on the page, or inside a preview container. */
+export interface PromptLayout {
+  /** "page": fixed to the viewport, slides in. "container": absolute inside its container, shown at once. */
+  frame: "page" | "container";
+  /** "auto" follows the system's dark mode; "light" and "dark" pick one palette. */
+  theme: "auto" | "light" | "dark";
+}
+
+function palette(colors: PromptColors, dark: boolean): string {
+  return dark
+    ? `--bg: ${colors.darkBackground}; --fg: ${colors.darkText}; --muted: ${colors.darkMutedText};
+    --accent: ${colors.darkAccent}; --accent-fg: ${colors.darkAccentText}; --border: ${colors.darkBorder};`
+    : `--bg: ${colors.background}; --fg: ${colors.text}; --muted: ${colors.mutedText};
+  --accent: ${colors.accent}; --accent-fg: ${colors.accentText}; --border: ${colors.border};`;
+}
+
+/** The prompt's CSS. The real popup and mountPromptPreview use the same rules; only placement and theme differ. */
+export function promptCss(colors: PromptColors, position: PromptPosition, layout: PromptLayout = { frame: "page", theme: "auto" }): string {
+  const page = layout.frame === "page";
+  const span = page ? "100vw" : "100%";
   const vertical = position.startsWith("top") ? "top" : "bottom";
-  const horizontal = position.endsWith("left") ? "left: 16px;" : position.endsWith("right") ? "right: 16px;" : "left: 50%; margin-left: calc(min(360px, 100vw - 32px) / -2);";
+  const horizontal = position.endsWith("left") ? "left: 16px;" : position.endsWith("right") ? "right: 16px;" : `left: 50%; margin-left: calc(min(360px, ${span} - 32px) / -2);`;
   const offset = vertical === "top" ? "-16px" : "16px";
+  const host = page ? ":host { all: initial; }" : ":host { all: initial; position: absolute; inset: 0; display: block; overflow: hidden; pointer-events: none; }";
+  const dark = layout.theme === "dark";
+  const auto = layout.theme === "auto";
   return `
-:host { all: initial; }
+${host}
 .panel {
-  --bg: ${colors.background}; --fg: ${colors.text}; --muted: ${colors.mutedText};
-  --accent: ${colors.accent}; --accent-fg: ${colors.accentText}; --border: ${colors.border};
-  position: fixed; ${vertical}: 16px; ${horizontal}
+  ${palette(colors, dark)}
+  position: ${page ? "fixed" : "absolute"}; ${vertical}: 16px; ${horizontal}
   z-index: 2147483000; box-sizing: border-box;
-  inline-size: min(360px, calc(100vw - 32px));
+  inline-size: min(360px, calc(${span} - 32px));
   padding: 16px; border-radius: 14px; border: 1px solid var(--border);
   background: var(--bg); color: var(--fg);
   box-shadow: 0 10px 30px rgb(0 0 0 / 0.18);
   font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  opacity: 0; transform: translateY(${offset});
-  transition: opacity 200ms ease-out, transform 200ms ease-out;
+  ${page ? `opacity: 0; transform: translateY(${offset});
+  transition: opacity 200ms ease-out, transform 200ms ease-out;` : ""}
 }
 .panel.open { opacity: 1; transform: none; }
 h2 { margin: 0 0 4px; font-size: 16px; line-height: 1.3; font-weight: 600; overflow-wrap: anywhere; }
@@ -108,13 +147,16 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .later { background: transparent; color: var(--fg); border-color: var(--border); }
 .later:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
 .allow { background: var(--accent); color: var(--accent-fg); }
-.allow:hover { filter: brightness(1.08); }
+.allow:hover { filter: brightness(1.08); }${
+    auto
+      ? `
 @media (prefers-color-scheme: dark) {
   .panel {
-    --bg: ${colors.darkBackground}; --fg: ${colors.darkText}; --muted: ${colors.darkMutedText};
-    --accent: ${colors.darkAccent}; --accent-fg: ${colors.darkAccentText}; --border: ${colors.darkBorder};
+    ${palette(colors, true)}
   }
-}
+}`
+      : ""
+  }
 @media (prefers-reduced-motion: reduce) {
   .panel { transform: none; transition: opacity 1ms linear; }
 }
@@ -124,21 +166,21 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }`;
 }
 
-/**
- * Shows the soft prompt: a small non-modal dialog that slides in with "Allow" and "Not now". Keyboard: Tab moves
- * between the two buttons, Escape is "Not now". Focus goes to "Allow" when it opens (not while the viewer is typing in a field) and back where it was when it
- * closes. Screen readers hear the title and text as the dialog's name and description.
- */
-export function showSoftPrompt(doc: Document, options: PromptOptions, handlers: SoftPromptHandlers): SoftPrompt {
-  const texts: PromptTexts = { ...DEFAULT_TEXTS, ...options.texts };
-  const colors: PromptColors = { ...DEFAULT_COLORS, ...options.colors };
-  doc.getElementById(PROMPT_HOST_ID)?.remove();
+/** The prompt's elements, before they are put on the page. */
+export interface PromptParts {
+  host: HTMLElement;
+  root: ShadowRoot;
+  panel: HTMLElement;
+  allow: HTMLButtonElement;
+  later: HTMLButtonElement;
+}
 
+/** Builds the prompt's shadow-root markup. Shared by showSoftPrompt and mountPromptPreview. */
+export function buildPrompt(doc: Document, texts: PromptTexts, colors: PromptColors, position: PromptPosition, layout: PromptLayout): PromptParts {
   const host = doc.createElement("div");
-  host.id = PROMPT_HOST_ID;
   const root = host.attachShadow({ mode: "open" });
   const style = doc.createElement("style");
-  style.textContent = css(colors, options.position ?? "bottom-right");
+  style.textContent = promptCss(colors, position, layout);
 
   const panel = doc.createElement("div");
   panel.className = "panel";
@@ -167,6 +209,21 @@ export function showSoftPrompt(doc: Document, options: PromptOptions, handlers: 
   actions.append(later, allow);
   panel.append(title, body, actions);
   root.append(style, panel);
+  return { host, root, panel, allow, later };
+}
+
+/**
+ * Shows the soft prompt: a small non-modal dialog that slides in with "Allow" and "Not now". Keyboard: Tab moves
+ * between the two buttons, Escape is "Not now". Focus goes to "Allow" when it opens (not while the viewer is typing in a field) and back where it was when it
+ * closes. Screen readers hear the title and text as the dialog's name and description.
+ */
+export function showSoftPrompt(doc: Document, options: PromptOptions, handlers: SoftPromptHandlers): SoftPrompt {
+  const texts: PromptTexts = { ...DEFAULT_TEXTS, ...options.texts };
+  const colors: PromptColors = { ...DEFAULT_COLORS, ...options.colors };
+  doc.getElementById(PROMPT_HOST_ID)?.remove();
+
+  const { host, panel, allow, later } = buildPrompt(doc, texts, colors, options.position ?? "bottom-right", { frame: "page", theme: "auto" });
+  host.id = PROMPT_HOST_ID;
 
   const previousFocus = doc.activeElement as HTMLElement | null;
   let closed = false;

@@ -4,6 +4,7 @@ import { EYZFlowPushClient, type EYZFlowPushOptions } from "../src/client";
 import { EYZFlowPushError } from "../src/errors";
 import { OPEN_MESSAGE, SUBSCRIPTION_CHANGE_MESSAGE, pushRefFrom, readOpenParams, withOpenParams } from "../src/messages";
 import { PROMPT_HOST_ID } from "../src/prompt";
+import type { PromptRenderContext } from "../src/client";
 import { fakeBrowser } from "./fake-browser";
 import { json, mockFetch, type Call } from "./helpers";
 import { fakeKey } from "./helpers";
@@ -12,7 +13,7 @@ const KEY_A = fakeKey(1);
 const KEY_B = fakeKey(2);
 
 /** A small stand-in for the backend. Like the real one, it keeps each viewer's row for this device apart. */
-function backend(options: { key?: string | null; status?: (call: Call) => Response | null } = {}) {
+function backend(options: { key?: string | null; status?: (call: Call) => Response | null; prompt?: unknown; preview?: unknown } = {}) {
   const viewers = new Map<string, { registered: boolean; optIn: boolean }>();
   const rowOf = (auth: string | undefined) => {
     const id = auth ?? "";
@@ -45,7 +46,11 @@ function backend(options: { key?: string | null; status?: (call: Call) => Respon
     const forced = options.status?.(call);
     if (forced) return forced;
     const path = new URL(call.url).pathname;
-    if (path.endsWith("/push-config")) return json(200, { web_push_public_key: state.key, fcm_enabled: false });
+    if (path.endsWith("/push-config")) return json(200, { web_push_public_key: state.key, fcm_enabled: false, prompt_by_platform: options.prompt ?? null });
+    if (path.endsWith("/push-prompt-preview")) {
+      if (options.preview && new URL(call.url).searchParams.get("token") === "good-token") return json(200, { prompt_by_platform: options.preview });
+      return json(404, { code: "preview_not_found", message: "No preview." });
+    }
     if (path.endsWith("/push-opens")) {
       if (!call.headers.Authorization) return json(401, { code: "unauthorized", message: "Sign in." });
       return new Response(null, { status: 204 });
@@ -110,6 +115,7 @@ function setup(
 
 afterEach(() => {
   document.body.innerHTML = "";
+  window.history.replaceState(null, "", "/");
   vi.useRealTimers();
 });
 
@@ -431,6 +437,266 @@ describe("soft prompt", () => {
   });
 });
 
+const DAY = 24 * 60 * 60 * 1000;
+const hostOf = () => document.getElementById(PROMPT_HOST_ID);
+const promptButton = (name: "allow" | "later") => hostOf()?.shadowRoot?.querySelector(`.${name}`) as HTMLButtonElement;
+const promptTitle = () => hostOf()?.shadowRoot?.querySelector("h2")?.textContent;
+function web(settings: Record<string, unknown>) {
+  return { web: settings, ios: null, android: null };
+}
+const BLOCK = { id: "b-1", template_key: "pp_01", block_group: "push_prompt", content: { de: { headline: "Hallo" } } };
+
+describe("prompt settings from the dashboard", () => {
+  it("uses the dashboard's texts for the page's language, its position and safe colours", async () => {
+    const { client } = setup(
+      { prompt: undefined, locale: "de-AT" },
+      {},
+      {
+        prompt: web({
+          trigger: "manual",
+          position: "top-left",
+          texts: { en: { title: "News?" }, de: { title: "Neuigkeiten?", allow: "Ja", later: "" } },
+          colors: { accent: "#123456", border: "red}body{display:none" },
+        }),
+      },
+    );
+    await expect(client.showPrompt()).resolves.toBe(true);
+    expect(promptTitle()).toBe("Neuigkeiten?");
+    expect(promptButton("allow").textContent).toBe("Ja");
+    expect(promptButton("later").textContent).toBe("Not now");
+    const css = hostOf()?.shadowRoot?.querySelector("style")?.textContent ?? "";
+    expect(css).toContain("--accent: #123456");
+    expect(css).not.toContain("display:none");
+    expect(css).toContain("top: 16px; left: 16px;");
+  });
+
+  it("lets code options win over the dashboard", async () => {
+    const { client } = setup(
+      { prompt: { texts: { title: "From code" }, asksConsent: true }, locale: "en" },
+      {},
+      { prompt: web({ trigger: "manual", texts: { en: { title: "From dashboard", body: "Dashboard body" } }, asks_consent: false }) },
+    );
+    await client.showPrompt();
+    expect(promptTitle()).toBe("From code");
+    expect(hostOf()?.shadowRoot?.querySelector("p")?.textContent).toBe("Dashboard body");
+  });
+
+  it("records consent and snoozes as the dashboard says", async () => {
+    const { client, server, browser } = setup({ prompt: undefined }, {}, { prompt: web({ trigger: "manual", asks_consent: false, snooze_days: 3 }) });
+    await client.showPrompt();
+    promptButton("later").click();
+    browser.advance(2 * DAY);
+    await expect(client.showPrompt()).resolves.toBe(false);
+    browser.advance(2 * DAY);
+    await expect(client.showPrompt()).resolves.toBe(true);
+    promptButton("allow").click();
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    expect("marketing_opt_in" in (puts(server.calls)[0].body as object)).toBe(false);
+  });
+
+  it("waits the dashboard's delay, and shows nothing by itself when it is off or manual", async () => {
+    vi.useFakeTimers();
+    const delayed = setup({ prompt: undefined }, {}, { prompt: web({ trigger: "delay", delay_seconds: 10 }) });
+    await delayed.client.start();
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(hostOf()).toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(hostOf()).not.toBeNull();
+    delayed.client.destroy();
+
+    for (const settings of [{ enabled: false }, { trigger: "manual" }]) {
+      const { client } = setup({ prompt: undefined }, {}, { prompt: web(settings) });
+      await client.start();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(hostOf()).toBeNull();
+      await expect(client.showPrompt()).resolves.toBe(true);
+      client.destroy();
+    }
+  });
+
+  it("shows on the matching app moment only", async () => {
+    vi.useFakeTimers();
+    const { client } = setup({ prompt: undefined }, {}, { prompt: web({ trigger: "moment", moment: "first_play" }) });
+    await client.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(hostOf()).toBeNull();
+    await expect(client.promptMoment("checkout")).resolves.toBe(false);
+    expect(hostOf()).toBeNull();
+    await expect(client.promptMoment("first_play")).resolves.toBe(true);
+    expect(hostOf()).not.toBeNull();
+  });
+
+  it("takes a moment set in code, and ignores moments when the trigger is not moment", async () => {
+    const coded = setup({ prompt: { trigger: "moment", moment: "signup_done" } });
+    await expect(coded.client.promptMoment("signup_done")).resolves.toBe(true);
+    document.body.innerHTML = "";
+    const delayed = setup({ prompt: undefined }, {}, { prompt: web({ trigger: "delay", moment: "first_play" }) });
+    await expect(delayed.client.promptMoment("first_play")).resolves.toBe(false);
+    const off = setup({ prompt: false }, {}, { prompt: web({ trigger: "moment", moment: "first_play" }) });
+    await expect(off.client.promptMoment("first_play")).resolves.toBe(false);
+  });
+
+  it("keeps the built-in behaviour when the team never saved settings", async () => {
+    vi.useFakeTimers();
+    const { client } = setup({ prompt: undefined });
+    await client.start();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(promptTitle()).toBe("Get news and offers as notifications?");
+  });
+});
+
+describe("custom block prompt", () => {
+  const blockSettings = { prompt: web({ trigger: "manual", style: "block", block: BLOCK, snooze_days: 5 }) };
+
+  it("hands the block to renderPrompt instead of drawing the popup; allow() registers with consent", async () => {
+    const cleanup = vi.fn();
+    let context: PromptRenderContext | null = null;
+    const renderPrompt = vi.fn((c: PromptRenderContext) => {
+      context = c;
+      return cleanup;
+    });
+    const { client, browser, server } = setup({ prompt: undefined, renderPrompt, locale: "de" }, {}, blockSettings);
+    await expect(client.showPrompt()).resolves.toBe(true);
+    expect(hostOf()).toBeNull();
+    expect(renderPrompt).toHaveBeenCalledTimes(1);
+    const ctx = context as unknown as PromptRenderContext;
+    expect(ctx.block).toMatchObject({ id: "b-1", template_key: "pp_01" });
+    expect(ctx.locale).toBe("de");
+    expect(ctx.preview).toBe(false);
+    // A second showPrompt while the block is up does nothing.
+    await expect(client.showPrompt()).resolves.toBe(false);
+    ctx.allow();
+    expect(browser.notification.requestPermission).toHaveBeenCalledTimes(1);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    ctx.allow();
+    expect(browser.notification.requestPermission).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    expect(puts(server.calls)[0].body).toMatchObject({ marketing_opt_in: true });
+  });
+
+  it("later() snoozes for the dashboard's days", async () => {
+    let ctx: PromptRenderContext | null = null;
+    const { client, browser } = setup(
+      {
+        prompt: undefined,
+        renderPrompt: (c) => {
+          ctx = c;
+        },
+      },
+      {},
+      blockSettings,
+    );
+    await client.showPrompt();
+    (ctx as unknown as PromptRenderContext).later();
+    browser.advance(4 * DAY);
+    await expect(client.showPrompt()).resolves.toBe(false);
+    browser.advance(2 * DAY);
+    await expect(client.showPrompt()).resolves.toBe(true);
+  });
+
+  it("falls back to the standard popup without renderPrompt, when it returns false or throws", async () => {
+    const onError = vi.fn();
+    const renderers = [
+      undefined,
+      () => false,
+      () => {
+        throw new Error("no template");
+      },
+    ];
+    for (const renderPrompt of renderers) {
+      const { client } = setup({ prompt: undefined, renderPrompt, onError }, {}, blockSettings);
+      await expect(client.showPrompt()).resolves.toBe(true);
+      expect(hostOf()).not.toBeNull();
+      document.body.innerHTML = "";
+    }
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("draws the popup when the dashboard has no block", async () => {
+    const renderPrompt = vi.fn(() => true);
+    const { client } = setup({ prompt: undefined, renderPrompt }, {}, { prompt: web({ trigger: "manual", style: "block", block: null }) });
+    await client.showPrompt();
+    expect(renderPrompt).not.toHaveBeenCalled();
+    expect(hostOf()).not.toBeNull();
+  });
+
+  it("destroy closes the block", async () => {
+    const cleanup = vi.fn();
+    const { client } = setup({ prompt: undefined, renderPrompt: () => cleanup }, {}, blockSettings);
+    await client.showPrompt();
+    client.destroy();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("prompt preview links", () => {
+  const draft = web({ trigger: "manual", enabled: false, texts: { en: { title: "Draft title" } } });
+
+  it("shows the draft at once, signed out and after Not now, and its buttons only close it", async () => {
+    window.history.replaceState(null, "", "/films?eyzflow_prompt_preview=good-token");
+    const { client, browser, server, signOut } = setup({ prompt: undefined, locale: "en" }, {}, { preview: draft });
+    signOut();
+    browser.storage.setItem("eyzflow.push.sf-1.snoozedUntil", String(Date.UTC(2030, 0, 1)));
+    const before = { ...browser.storage.data };
+    await client.start();
+    await vi.waitFor(() => expect(hostOf()).not.toBeNull());
+    expect(promptTitle()).toBe("Draft title");
+    promptButton("allow").click();
+    expect(hostOf()).toBeNull();
+    expect(browser.notification.requestPermission).not.toHaveBeenCalled();
+    expect(puts(server.calls)).toHaveLength(0);
+    expect(browser.storage.data).toEqual(before);
+    // The link stays in the address, so a reload shows it again.
+    expect(window.location.search).toBe("?eyzflow_prompt_preview=good-token");
+  });
+
+  it("Not now and Escape only close it too, even with permission already granted", async () => {
+    window.history.replaceState(null, "", "/?eyzflow_prompt_preview=good-token");
+    const { client, browser } = setup({ prompt: undefined }, { permission: "granted" }, { preview: draft });
+    await client.start();
+    await vi.waitFor(() => expect(hostOf()).not.toBeNull());
+    const before = { ...browser.storage.data };
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(hostOf()).toBeNull();
+    expect(browser.storage.data).toEqual(before);
+  });
+
+  it("gives renderPrompt preview: true, and its answers only close", async () => {
+    window.history.replaceState(null, "", "/?eyzflow_prompt_preview=good-token");
+    let ctx: PromptRenderContext | null = null;
+    const cleanup = vi.fn();
+    const { client, browser } = setup(
+      {
+        prompt: undefined,
+        renderPrompt: (c) => {
+          ctx = c;
+          return cleanup;
+        },
+      },
+      {},
+      { preview: web({ style: "block", block: BLOCK }) },
+    );
+    await client.start();
+    await vi.waitFor(() => expect(ctx).not.toBeNull());
+    const c = ctx as unknown as PromptRenderContext;
+    expect(c.preview).toBe(true);
+    c.allow();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(browser.notification.requestPermission).not.toHaveBeenCalled();
+  });
+
+  it("does nothing for a wrong token, and does not plan the normal prompt meanwhile", async () => {
+    vi.useFakeTimers();
+    window.history.replaceState(null, "", "/?eyzflow_prompt_preview=bad-token");
+    const onError = vi.fn();
+    const { client } = setup({ prompt: undefined, onError }, {}, { preview: draft });
+    await client.start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(hostOf()).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+  });
+});
+
 describe("notification clicks", () => {
   it("calls onOpen with the campaign and link from the service worker", async () => {
     const onOpen = vi.fn();
@@ -684,7 +950,7 @@ describe("EYZFlowPush", () => {
     const push = createEYZFlowPush(fakeBrowser().env);
     await expect(push.getState()).rejects.toMatchObject({ code: "not_initialized" });
     await expect(push.init({} as EYZFlowPushOptions)).rejects.toMatchObject({ code: "not_initialized" });
-    expect(push.version).toBe("0.2.0");
+    expect(push.version).toBe("0.3.0");
   });
 
   it("works end to end through the singleton API", async () => {

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0 (2026-12-13)
+
+Prompt settings from the dashboard, custom blocks and preview.
+
+- Reads the storefront's prompt settings from push-config (`prompt_by_platform.web`). Code options win field by
+  field, then the dashboard, then the built-in defaults; `prompt: false` still turns the prompt off. Without saved
+  settings nothing changes.
+- Triggers: after a delay, after an app moment, or only from the app's own button. New `promptMoment(name)` shows
+  the prompt when the trigger is that moment. New code options `prompt.trigger` and `prompt.moment`.
+- On/off, days after "Not now", "Allow also means yes to news and offers", position, texts per language (exact
+  locale, then language, then `en`, then the built-in texts; empty texts use the built-in ones) and light/dark
+  colours from the dashboard. The prompt's language is the `locale` option, else `<html lang>`, else the browser's.
+- Colours from the dashboard must be a plain CSS colour that the browser accepts (`CSS.supports`); anything else is
+  dropped before it reaches the popup's styles.
+- Custom block style: the new `renderPrompt({ block, locale, allow, later, preview })` init option draws the
+  dashboard's content block in the site's own design. Returning `false`, throwing, no `renderPrompt` or no block
+  falls back to the standard popup.
+- Preview links: `?eyzflow_prompt_preview=<token>` shows the draft at once from `GET push-prompt-preview`; its
+  buttons only close it. A wrong or expired token shows nothing.
+- New `mountPromptPreview(container, { texts, colors, position, theme })` draws the standard popup inside an element
+  with the popup's own markup and CSS, for the dashboard's preview.
+- New exports: `PushApiClient.getPromptPreview()`, `resolvePrompt`, `isSafePromptColor`, `PROMPT_PREVIEW_PARAM`,
+  `PROMPT_PREVIEW_ATTRIBUTE` and the types `PromptRenderContext`, `PromptRenderResult`, `PromptPosition`,
+  `PromptTrigger`, `PromptStyle`, `PromptBlock`, `DashboardPrompt`, `DashboardPromptColors`, `PromptByPlatform`,
+  `ResolvedPrompt`, `PromptPreview`, `PromptPreviewOptions`. `PushConfig` gains `prompt_by_platform`.
+- The service worker is unchanged from 0.2.0.
+
 ## 0.2.0 (2026-12-13)
 
 Opens and revenue.

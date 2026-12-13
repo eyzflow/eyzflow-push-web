@@ -1,5 +1,6 @@
 import { EYZFlowPushError } from "./errors";
 import type { PushRef } from "./messages";
+import { parsePromptByPlatform, type PromptByPlatform } from "./prompt-settings";
 
 export const DEFAULT_API_BASE_URL = "https://api.eyzflow.com";
 
@@ -7,6 +8,13 @@ export const DEFAULT_API_BASE_URL = "https://api.eyzflow.com";
 export interface PushConfig {
   web_push_public_key: string | null;
   fcm_enabled: boolean;
+  /** The prompt settings from the dashboard, per platform. Null when the team never saved any. */
+  prompt_by_platform: PromptByPlatform | null;
+}
+
+/** GET push-prompt-preview: the draft prompt settings a preview link shows. */
+export interface PromptPreview {
+  prompt_by_platform: PromptByPlatform | null;
 }
 
 /** What the backend knows about this viewer on this device. */
@@ -73,11 +81,29 @@ export class PushApiClient {
   /** The storefront's push setup. No sign-in needed. */
   async getConfig(): Promise<PushConfig> {
     const response = await this.send(`${this.base}/push-config`, { method: "GET", headers: { Accept: "application/json" } });
-    const body = (await readJson(response)) as Partial<PushConfig> | null;
+    const body = (await readJson(response)) as (Partial<Record<keyof PushConfig, unknown>> & Record<string, unknown>) | null;
     return {
       web_push_public_key: typeof body?.web_push_public_key === "string" && body.web_push_public_key ? body.web_push_public_key : null,
       fcm_enabled: body?.fcm_enabled === true,
+      prompt_by_platform: parsePromptByPlatform(body?.prompt_by_platform),
     };
+  }
+
+  /**
+   * The draft prompt settings behind a preview link (`?eyzflow_prompt_preview=<token>`). No sign-in needed. Null
+   * when the token is wrong or expired (404).
+   */
+  async getPromptPreview(token: string): Promise<PromptPreview | null> {
+    const url = `${this.base}/push-prompt-preview?token=${encodeURIComponent(token)}`;
+    let response: Response;
+    try {
+      response = await this.send(url, { method: "GET", headers: { Accept: "application/json" }, cache: "no-store" });
+    } catch (error) {
+      if (error instanceof EYZFlowPushError && error.status === 404) return null;
+      throw error;
+    }
+    const body = (await readJson(response)) as { prompt_by_platform?: unknown } | null;
+    return { prompt_by_platform: parsePromptByPlatform(body?.prompt_by_platform) };
   }
 
   /** PUT push-token: saves this device's subscription. Call again whenever the subscription changes. */

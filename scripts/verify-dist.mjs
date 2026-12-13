@@ -25,7 +25,7 @@ dom.window.eval(iife);
 const api = dom.window.EYZFlowPush;
 if (!api) fail("window.EYZFlowPush is not defined");
 else {
-  for (const name of ["init", "enable", "showPrompt", "sync", "setConsent", "getState", "disable", "signOut", "isSupported"]) {
+  for (const name of ["init", "enable", "showPrompt", "promptMoment", "sync", "setConsent", "getState", "disable", "signOut", "isSupported"]) {
     if (typeof api[name] !== "function") fail(`window.EYZFlowPush.${name} is not a function`);
   }
   if (api.version !== JSON.parse(readFileSync("package.json", "utf8")).version) fail("window.EYZFlowPush.version does not match package.json");
@@ -37,7 +37,7 @@ else {
 }
 
 const esm = await import(pathToFileURL(resolve("dist/index.js")).href);
-for (const name of ["EYZFlowPush", "createEYZFlowPush", "EYZFlowPushClient", "PushApiClient", "EYZFlowPushError", "getDeviceId", "detectSupport"]) {
+for (const name of ["EYZFlowPush", "createEYZFlowPush", "EYZFlowPushClient", "PushApiClient", "EYZFlowPushError", "getDeviceId", "detectSupport", "mountPromptPreview", "resolvePrompt", "isSafePromptColor"]) {
   if (!(name in esm)) fail(`ESM build does not export ${name}`);
 }
 if (esm.default !== esm.EYZFlowPush) fail("ESM default export is not EYZFlowPush");

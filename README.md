@@ -26,7 +26,7 @@ worker that shows campaigns and handles clicks.
 With a script tag, which defines `window.EYZFlowPush`:
 
 ```html
-<script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.2.0/dist/eyzflow-push.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.3.0/dist/eyzflow-push.min.js"></script>
 ```
 
 From npm:
@@ -38,7 +38,7 @@ npm install @eyzflow/push-web
 Or from git (the `prepare` script builds `dist/` during the install):
 
 ```sh
-npm install github:eyzflow/eyzflow-push-web#v0.2.0
+npm install github:eyzflow/eyzflow-push-web#v0.3.0
 ```
 
 ### Serve the service worker
@@ -47,12 +47,12 @@ The browser needs the service worker from your own origin, so it cannot come fro
 the root of your site, so it is served at `/eyzflow-push-sw.js`:
 
 - With the script tag: download `eyzflow-push-sw.js` from the
-  [v0.2.0 release](https://github.com/eyzflow/eyzflow-push-web/releases/tag/v0.2.0) and serve it from your site.
+  [v0.3.0 release](https://github.com/eyzflow/eyzflow-push-web/releases/tag/v0.3.0) and serve it from your site.
 - With npm: copy `node_modules/@eyzflow/push-web/dist/eyzflow-push-sw.js`.
 
 Use the worker from the same version as the library, and replace it when you update. Coming from 0.1.0, replace
-`eyzflow-push-sw.js` too: the 0.2.0 worker is the one that puts the push's ids into the page a click opens (see
-[Opens and revenue](#opens-and-revenue)).
+`eyzflow-push-sw.js` too: since 0.2.0 the worker puts the push's ids into the page a click opens (see
+[Opens and revenue](#opens-and-revenue)). The 0.3.0 worker is the same as 0.2.0.
 
 If your site already has a service worker, do not register a second one at the same scope. Load this one into yours
 instead:
@@ -128,6 +128,118 @@ button.addEventListener("click", () => {
   EYZFlowPush.enable({ marketingOptIn: true }).then(updateUi, showError);
 });
 ```
+
+## Prompt settings from the dashboard
+
+The team can set the soft prompt up without a release of your site, in the EYZFlow dashboard under the storefront's
+Push page, in the Prompt card. The library reads these settings from push-config (`prompt_by_platform.web`) on every
+page load:
+
+| Setting | What it does |
+|---|---|
+| On/off | Off: no automatic prompt. `showPrompt()` from your own button still works. |
+| When | After a number of seconds, after an app moment (see [App moments](#app-moments-promptmoment)), or only from your own button (`showPrompt()`). |
+| Days after "Not now" | How long the prompt stays away after "Not now". |
+| "Allow" also means yes to news and offers | Whether "Allow" also records the viewer's marketing consent (`asksConsent`). |
+| Style | The standard popup, or a custom content block your site draws (see [Custom block](#custom-block-renderprompt)). |
+| Position, texts, colours | For the standard popup. Texts per language; colours for light and dark mode. |
+
+Which wins:
+
+1. Options you pass in code (`prompt: { ... }`) win, field by field. `prompt: false` still turns the prompt off,
+   and `prompt: { auto: false }` still means "only from my own button".
+2. Then the dashboard's settings.
+3. Then the built-in defaults (after 3 seconds, 30 days, bottom right, the English texts below).
+
+So to let the team decide, pass nothing (or only what you want to fix) under `prompt`.
+
+- **Texts** are picked for the `locale` option, else the page's `<html lang>`, else the browser's language: the exact
+  locale (`de-AT`), then its language (`de`), then `en`. A text left empty in the dashboard uses the built-in one.
+- **Colours** from the dashboard are checked before they go into the popup's styles: only plain colours (`#rgb`,
+  `#rrggbb`, with or without alpha, `rgb()`, `rgba()`, `hsl()`, `hsla()` with numbers, or a colour name) that the
+  browser accepts (`CSS.supports("color", value)`) are used; any other value is dropped and the default is used.
+  Colours you pass in code are your own and used as they are (`var(--brand)` works there).
+- A saved change reaches sites within about two minutes (push-config is cached for a minute at the edge).
+
+### App moments: `promptMoment()`
+
+With "When: after an app moment", the prompt waits until your site says the moment happened, for example after the
+first film started:
+
+```js
+player.addEventListener("play", () => {
+  EYZFlowPush.promptMoment("first_play");
+}, { once: true });
+```
+
+`promptMoment(name)` shows the prompt (with the same checks as `showPrompt()`, including "Not now") only when the
+trigger is "moment" and `name` is the moment set in the dashboard. Otherwise it does nothing, so you can call it for
+every moment your site knows. It resolves whether the prompt was shown. In code, `prompt: { trigger: "moment",
+moment: "first_play" }` sets the same.
+
+### Custom block: `renderPrompt`
+
+With "Style: Custom block", the team picks one of the storefront's content blocks (a prompt template from CMS >
+Blocks), and your site draws it in its own design. Pass `renderPrompt` to `init()`:
+
+```js
+await EYZFlowPush.init({
+  storefrontId,
+  accessToken,
+  renderPrompt: ({ block, locale, allow, later, preview }) => {
+    const content = block.content[locale] ?? block.content[locale.split("-")[0]] ?? block.content.en;
+    if (!content) return false; // the standard popup is shown instead
+    const element = myDesign.renderPromptBlock(block.template_key, content);
+    // Call allow() straight from the click: the browser only shows its prompt for a user's click.
+    element.querySelector(".allow").addEventListener("click", allow);
+    element.querySelector(".later").addEventListener("click", later);
+    document.body.append(element);
+    return () => element.remove(); // called when the prompt closes
+  },
+});
+```
+
+- `block` is the content block as the public `/content-blocks` endpoint returns it: `id`, `template_key`,
+  `block_group` and `content` per locale with the template's placeholders (`pp_01` Card, `pp_02` Banner, `pp_03`
+  Large: `headline`, `body`, `image`, `allow_label`, `later_label`).
+- `allow()` asks the browser for permission, subscribes, registers, and records consent when the dashboard says
+  "Allow" means yes to news and offers. `later()` keeps the prompt away for the dashboard's days. Either one closes
+  the block (your returned function is called). Only the first answer counts.
+- Return `false`, or throw, to get the standard popup instead. Without `renderPrompt`, or when the block was deleted
+  or unpublished, the standard popup is shown with the dashboard's texts and colours.
+- Prompt blocks are shown to everyone who gets the prompt; a block's visibility rules do not apply to them.
+
+### Preview links
+
+"Preview on site" in the dashboard opens your site with `?eyzflow_prompt_preview=<token>` in the address. `init()`
+sees it, fetches the draft settings (`GET push-prompt-preview`) and shows the prompt at once, whether or not anyone
+is signed in, notifications are allowed, or "Not now" was clicked. In a preview, "Allow" and "Not now" (and Escape)
+only close the prompt: nothing is asked, registered, recorded or snoozed, and `renderPrompt` gets `preview: true`.
+The automatic prompt is not planned on such a page. A link works for an hour; a wrong or expired token shows nothing.
+`prompt: false` in code also turns previews off.
+
+### Preview in a settings page: `mountPromptPreview`
+
+For the dashboard (or any settings page), `mountPromptPreview` draws the standard popup inside an element, with the
+same markup and CSS as on a site:
+
+```js
+import { mountPromptPreview } from "@eyzflow/push-web";
+
+const unmount = mountPromptPreview(frameElement, {
+  texts: { title: "Neuigkeiten?", body: "", allow: "Ja", later: "Nicht jetzt" }, // empty = default
+  colors: { accent: "#4f46e5", dark_accent: "#818cf8" }, // dashboard (snake_case) or camelCase keys
+  position: "bottom-right",
+  theme: "light", // or "dark"
+});
+// Later, or before mounting again with new settings:
+unmount();
+```
+
+It is drawn in a shadow root on a child of the element, placed inside the element (not the viewport, so a phone
+frame shows it as a phone would), at once, without animation, and not interactive (hidden from screen readers and
+out of the tab order). The element is made `position: relative` while the preview is mounted, when it was static.
+Unsafe colours are dropped as on a site.
 
 ## Consent
 
@@ -227,6 +339,7 @@ Errors are `EYZFlowPushError` with a `code` (see below).
 | `init(options)` | Sets the library up for one storefront and returns the state. Calling it again replaces the earlier setup. |
 | `enable({ marketingOptIn? })` | Asks the browser for permission, subscribes and registers. Call it from a click. |
 | `showPrompt({ force? })` | Shows the soft prompt when it makes sense. `force` ignores "Not now". Resolves whether it was shown. |
+| `promptMoment(name)` | An app moment happened; shows the prompt when its trigger is that moment. Resolves whether it was shown. |
 | `sync({ force? })` | Registers the device when the subscription changed or the backend lacks it for the signed-in viewer, and sends opens that waited for a sign-in. `force` always registers. |
 | `setConsent(boolean)` | Records the viewer's answer to news and offers. Registers first when needed. |
 | `getState()` | What the browser and the backend know now (below). |
@@ -248,7 +361,8 @@ Errors are `EYZFlowPushError` with a `code` (see below).
 | `locale` | the viewer's profile language | Language of the notifications, e.g. `"de"`. |
 | `onOpen` | | `({ campaignId, journeyId, journeyStepId, link, data }) => void`, see [Tap handling](#tap-handling). The open is reported by the library, see [Opens and revenue](#opens-and-revenue). |
 | `onError` | | Errors from background work (automatic sync, the prompt). Calls you make reject instead. |
-| `prompt` | `{}` | `false` turns the soft prompt off. Else `{ auto, delayMs, snoozeDays, asksConsent, position, texts, colors }`. |
+| `prompt` | `{}` | `false` turns the soft prompt off. Else `{ auto, trigger, delayMs, moment, snoozeDays, asksConsent, position, texts, colors }`; what you leave out comes from the [dashboard](#prompt-settings-from-the-dashboard). |
+| `renderPrompt` | | `({ block, locale, allow, later, preview }) => false \| void \| (() => void)`: draws a custom prompt block, see [Custom block](#custom-block-renderprompt). |
 
 `texts` takes `title`, `body`, `allow` and `later`. `colors` takes `background`, `text`, `mutedText`, `accent`,
 `accentText`, `border` and the same names starting with `dark` for dark mode.
@@ -271,14 +385,18 @@ does not retry), `permission_denied`, `permission_dismissed`, `subscribe_failed`
 `unknown_push_service`, `invalid_subscription_keys`, `token_required`.
 
 Also exported for advanced use: `createEYZFlowPush`, `EYZFlowPushClient`, `PushApiClient` (with `reportOpen`),
-`getDeviceId`, `detectSupport`, `isEYZFlowPushError`, `pushRefFrom`, `OPEN_QUERY_PARAMS`, `PENDING_OPEN_MAX_AGE_MS` and
-the types.
+`getDeviceId`, `detectSupport`, `isEYZFlowPushError`, `pushRefFrom`, `OPEN_QUERY_PARAMS`, `PENDING_OPEN_MAX_AGE_MS`,
+`mountPromptPreview`, `resolvePrompt` (code options + dashboard settings + locale → the prompt as it will behave),
+`isSafePromptColor`, `PROMPT_PREVIEW_PARAM`, `PROMPT_PREVIEW_ATTRIBUTE` and the types (`PromptRenderContext`,
+`PromptBlock`, `DashboardPrompt`, `DashboardPromptColors`, `PromptByPlatform`, `PromptPreviewOptions`, ...).
 
 ## Troubleshooting
 
 - **The prompt never shows.** It shows only when a viewer is signed in, the storefront has Web Push set up, the browser
-  has not been asked yet and "Not now" was not clicked in the last 30 days. Check `getState()`; call
-  `showPrompt({ force: true })` to test.
+  has not been asked yet and "Not now" was not clicked in the last 30 days (or the dashboard's days). Check the
+  dashboard's Prompt card too: it may be off, wait for an app moment you never call `promptMoment()` for, or be
+  "only from the app's own button". Check `getState()`; call `showPrompt({ force: true })` to test, or use "Preview on
+  site".
 - **`permission` is `"denied"`.** The viewer blocked notifications. Only they can change that, in the browser's site
   settings. The library does not ask again.
 - **`push_not_configured`.** The storefront has no VAPID keys yet. See [Storefront setup](#storefront-setup).

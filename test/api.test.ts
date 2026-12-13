@@ -38,7 +38,7 @@ describe("PushApiClient", () => {
 
   it("reads push-config without sign-in headers", async () => {
     const { api, calls } = client(() => json(200, { web_push_public_key: "BKEY", fcm_enabled: true }), null);
-    await expect(api.getConfig()).resolves.toEqual({ web_push_public_key: "BKEY", fcm_enabled: true });
+    await expect(api.getConfig()).resolves.toEqual({ web_push_public_key: "BKEY", fcm_enabled: true, prompt_by_platform: null });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`${base}/push-config`);
     expect(calls[0].method).toBe("GET");
@@ -48,7 +48,63 @@ describe("PushApiClient", () => {
 
   it("reads a missing key as null", async () => {
     const { api } = client(() => json(200, { web_push_public_key: null, fcm_enabled: false }));
-    await expect(api.getConfig()).resolves.toEqual({ web_push_public_key: null, fcm_enabled: false });
+    await expect(api.getConfig()).resolves.toEqual({ web_push_public_key: null, fcm_enabled: false, prompt_by_platform: null });
+  });
+
+  it("reads the dashboard's prompt settings for the web, dropping unsafe values", async () => {
+    const { api } = client(() =>
+      json(200, {
+        web_push_public_key: "K",
+        fcm_enabled: false,
+        prompt_by_platform: {
+          web: {
+            enabled: true,
+            trigger: "moment",
+            delay_seconds: 9000,
+            moment: "first_play",
+            snooze_days: 0,
+            asks_consent: false,
+            style: "block",
+            position: "middle",
+            texts: { DE: { title: "Neu?", body: "", allow: 5 } },
+            colors: { accent: "#ff0000", background: "red;}*{display:none", text: "url(https://x.test/a)" },
+            block: { id: "b-1", template_key: "pp_01", block_group: "push_prompt", content: { de: { headline: "Hallo" } } },
+          },
+          ios: null,
+        },
+      }),
+    );
+    const config = await api.getConfig();
+    expect(config.prompt_by_platform?.ios).toBeNull();
+    expect(config.prompt_by_platform?.android).toBeNull();
+    expect(config.prompt_by_platform?.web).toEqual({
+      enabled: true,
+      trigger: "moment",
+      delay_seconds: 600,
+      moment: "first_play",
+      snooze_days: 1,
+      asks_consent: false,
+      style: "block",
+      position: "bottom-right",
+      texts: { de: { title: "Neu?" } },
+      colors: { accent: "#ff0000" },
+      block: { id: "b-1", template_key: "pp_01", block_group: "push_prompt", content: { de: { headline: "Hallo" } } },
+    });
+  });
+
+  it("reads a preview link's draft without sign-in and without cache, and null for a wrong token", async () => {
+    const { api, calls } = client(
+      (call) =>
+        call.url.includes("token=good%2Ftoken")
+          ? json(200, { prompt_by_platform: { web: { trigger: "manual" } } })
+          : json(404, { code: "preview_not_found", message: "No preview." }),
+      null,
+    );
+    const preview = await api.getPromptPreview("good/token");
+    expect(preview?.prompt_by_platform?.web?.trigger).toBe("manual");
+    expect(calls[0].url).toBe(`${base}/push-prompt-preview?token=good%2Ftoken`);
+    expect(calls[0].headers.Authorization).toBeUndefined();
+    await expect(api.getPromptPreview("bad")).resolves.toBeNull();
   });
 
   it("registers with Authorization and x-device-id and the web_push body", async () => {
