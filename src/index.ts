@@ -15,9 +15,11 @@ export { detectSupport } from "./support";
 export type { SupportInfo, UnsupportedReason } from "./support";
 export { DEFAULT_TEXTS, DEFAULT_COLORS } from "./prompt";
 export type { PromptOptions, PromptTexts, PromptColors } from "./prompt";
-export type { PushOpenEvent, PushData } from "./messages";
+export type { PushOpenEvent, PushData, PushRef } from "./messages";
+export { OPEN_QUERY_PARAMS, pushRefFrom } from "./messages";
+export { PENDING_OPEN_MAX_AGE_MS } from "./opens";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 /** The public API, the same as window.EYZFlowPush in the script-tag build. */
 export interface EYZFlowPushApi {

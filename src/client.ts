@@ -2,7 +2,8 @@ import { PushApiClient, buildWebPushBody, type FetchLike, type PushConfig, type 
 import { base64UrlToUint8Array, uint8ArrayToBase64Url } from "./base64url";
 import { defaultStorage, getDeviceId, type KeyValueStore } from "./device-id";
 import { EYZFlowPushError } from "./errors";
-import { READY_MESSAGE, isOpenMessage, isSubscriptionChangeMessage, type PushOpenEvent } from "./messages";
+import { READY_MESSAGE, isOpenMessage, isSubscriptionChangeMessage, pushRefFrom, readOpenParams, type PushOpenEvent } from "./messages";
+import { OpenReporter } from "./opens";
 import { showSoftPrompt, type PromptOptions, type SoftPrompt } from "./prompt";
 import { detectSupport, type SupportInfo, type UnsupportedReason } from "./support";
 
@@ -29,7 +30,7 @@ export interface EYZFlowPushOptions {
   locale?: string;
   /**
    * A notification of this site was clicked. Runs in the page the click focused or opened (also when no page of the
-   * site was open before), once init has run there.
+   * site was open before), once init has run there. The open itself is reported to EYZFlow by the library.
    */
   onOpen?: (event: PushOpenEvent) => void;
   /** Something went wrong in the background (an automatic sync, the prompt). Calls you make reject instead. */
@@ -107,6 +108,7 @@ export class EYZFlowPushClient {
   private lastState: ViewerPushState | null = null;
   private queue: Promise<void> = Promise.resolve();
   private readonly removeListeners: Array<() => void> = [];
+  private readonly opens: OpenReporter;
 
   constructor(
     readonly options: EYZFlowPushOptions,
@@ -122,10 +124,25 @@ export class EYZFlowPushClient {
       deviceId: () => options.deviceId ?? getDeviceId(env.storage),
       fetch: env.fetch,
     });
+    this.opens = new OpenReporter({
+      send: (ref) => this.api.reportOpen(ref),
+      signedIn: () => this.api.hasAccessToken(),
+      load: () => (this.env.storage ? this.env.storage.getItem(this.key("opens")) : undefined),
+      save: (value) => this.write("opens", value),
+      now: () => this.env.now(),
+      setTimer: (run, ms) => (this.env.window ? this.env.window.setTimeout(run, ms) : setTimeout(run, ms)),
+      clearTimer: (handle) => {
+        if (this.env.window) this.env.window.clearTimeout(handle as number);
+        else clearTimeout(handle as ReturnType<typeof setTimeout>);
+      },
+      onError: (error) => this.report(error),
+    });
   }
 
   /** Listens for clicks from the service worker, syncs a granted subscription, and plans the soft prompt. */
   async start(): Promise<EYZFlowPushState> {
+    this.takeOpenFromAddress();
+    void this.opens.flush();
     if (this.support.supported) {
       this.listen();
       if (this.permission() === "granted") await this.sync().catch((error) => this.report(error));
@@ -137,6 +154,7 @@ export class EYZFlowPushClient {
   /** Stops listening and closes the prompt. */
   destroy(): void {
     this.cancelPrompt();
+    this.opens.stop();
     while (this.removeListeners.length) this.removeListeners.pop()?.();
   }
 
@@ -173,6 +191,8 @@ export class EYZFlowPushClient {
    * even when nothing changed.
    */
   async sync(options: { force?: boolean } = {}): Promise<EYZFlowPushState> {
+    // A viewer may just have signed in: opens waiting for one go out now.
+    void this.opens.flush();
     let known: ViewerPushState | null = null;
     if (this.permission() === "granted" && (await this.api.hasAccessToken())) {
       known = await this.subscribeAndRegister({ force: options.force === true });
@@ -467,12 +487,26 @@ export class EYZFlowPushClient {
     if (!container || typeof container.addEventListener !== "function") return;
     const onMessage = (event: MessageEvent) => {
       if (isOpenMessage(event.data)) {
-        const { campaignId, link, data } = event.data;
+        const data = event.data.data && typeof event.data.data === "object" ? event.data.data : {};
+        // A worker older than this library sends no journey ids in the message; they are in its data either way.
+        const ref = pushRefFrom({
+          campaign_id: event.data.campaignId ?? data.campaign_id,
+          journey_id: event.data.journeyId ?? data.journey_id,
+          journey_step_id: event.data.journeyStepId ?? data.journey_step_id,
+        });
+        const open: PushOpenEvent = {
+          campaignId: ref && "campaign_id" in ref ? ref.campaign_id : null,
+          journeyId: ref && "journey_id" in ref ? ref.journey_id : null,
+          journeyStepId: ref && "journey_step_id" in ref ? ref.journey_step_id : null,
+          link: event.data.link ?? null,
+          data,
+        };
         try {
-          this.options.onOpen?.({ campaignId: campaignId ?? null, link: link ?? null, data: data ?? {} });
+          this.options.onOpen?.(open);
         } catch (error) {
           this.report(error);
         }
+        void this.opens.record(ref);
       } else if (isSubscriptionChangeMessage(event.data)) {
         void this.sync().catch((error) => this.report(error));
       }
@@ -481,6 +515,23 @@ export class EYZFlowPushClient {
     this.removeListeners.push(() => container.removeEventListener("message", onMessage));
     if (typeof container.startMessages === "function") container.startMessages();
     this.sayReady(container);
+  }
+
+  /**
+   * A click that opened this page left the push's ids in the address (eyz_push_campaign, eyz_push_journey,
+   * eyz_push_step): keeps the open for reporting and takes the parameters out of the address bar.
+   */
+  private takeOpenFromAddress(): void {
+    const w = this.env.window;
+    if (!w) return;
+    try {
+      const { ref, found, url } = readOpenParams(w.location.href);
+      if (!found) return;
+      w.history.replaceState(w.history.state, "", url);
+      void this.opens.record(ref);
+    } catch {
+      // No usable address or history: nothing to take.
+    }
   }
 
   /** Tells the worker this page listens, so a click that opened the page is handed over. */

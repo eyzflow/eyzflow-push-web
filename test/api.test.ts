@@ -163,4 +163,27 @@ describe("PushApiClient", () => {
     });
     expect((await rejection(api.getConfig())).code).toBe("network");
   });
+
+  it("reports an open with a campaign body or a journey body", async () => {
+    const { api, calls } = client(() => new Response(null, { status: 204 }));
+    await api.reportOpen({ campaign_id: "c-1" });
+    await api.reportOpen({ journey_id: "j-1", journey_step_id: "s-1" });
+    expect(calls.map((c) => [c.method, c.url, c.body])).toEqual([
+      ["POST", `${base}/push-opens`, { campaign_id: "c-1" }],
+      ["POST", `${base}/push-opens`, { journey_id: "j-1", journey_step_id: "s-1" }],
+    ]);
+    expect(calls[0].headers).toMatchObject({ Authorization: "Bearer viewer-token", "x-device-id": "device-1", "Content-Type": "application/json" });
+  });
+
+  it("sends exactly one shape even when given extra fields", async () => {
+    const { api, calls } = client(() => new Response(null, { status: 204 }));
+    await api.reportOpen({ campaign_id: "c-1", journey_id: "j-1" } as never);
+    expect(calls[0].body).toEqual({ campaign_id: "c-1" });
+  });
+
+  it("does not report an open while signed out", async () => {
+    const { api, calls } = client(() => new Response(null, { status: 204 }), null);
+    expect((await rejection(api.reportOpen({ campaign_id: "c-1" }))).code).toBe("not_signed_in");
+    expect(calls).toHaveLength(0);
+  });
 });

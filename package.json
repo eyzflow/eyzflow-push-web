@@ -1,6 +1,6 @@
 {
   "name": "@eyzflow/push-web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Web push notifications for EYZFlow storefront websites: soft prompt, subscription, consent and a service worker.",
   "license": "MIT",
   "author": "EYZ Media",

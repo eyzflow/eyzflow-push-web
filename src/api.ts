@@ -1,4 +1,5 @@
 import { EYZFlowPushError } from "./errors";
+import type { PushRef } from "./messages";
 
 export const DEFAULT_API_BASE_URL = "https://api.eyzflow.com";
 
@@ -97,6 +98,15 @@ export class PushApiClient {
   /** DELETE push-token: on sign-out, or when the viewer turns notifications off. */
   async remove(): Promise<void> {
     await this.authed("DELETE", "/push-token");
+  }
+
+  /**
+   * POST push-opens: the signed-in viewer opened a push of this campaign or journey step. Gives the campaign or journey
+   * revenue credit. Idempotent: a repeat only moves the last-opened time.
+   */
+  async reportOpen(ref: PushRef): Promise<void> {
+    const body = "campaign_id" in ref ? { campaign_id: ref.campaign_id } : { journey_id: ref.journey_id, journey_step_id: ref.journey_step_id };
+    await this.authed("POST", "/push-opens", body);
   }
 
   /** Whether a viewer is signed in right now. */

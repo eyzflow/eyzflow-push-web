@@ -13,7 +13,8 @@ document.getElementById("setup").addEventListener("submit", (event) => {
     apiBaseUrl: document.getElementById("api").value.trim(),
     accessToken: async () => token || null,
     prompt: { delayMs: 500 },
-    onOpen: ({ campaignId, link }) => show(`Opened campaign ${campaignId} with link ${link}`),
+    onOpen: ({ campaignId, journeyId, journeyStepId, link }) =>
+      show(campaignId ? `Opened campaign ${campaignId} with link ${link}` : `Opened journey ${journeyId} step ${journeyStepId} with link ${link}`),
     onError: fail,
   }).then(show, fail);
 });

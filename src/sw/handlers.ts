@@ -1,4 +1,4 @@
-import { OPEN_MESSAGE, SUBSCRIPTION_CHANGE_MESSAGE, type OpenMessage, type PushData } from "../messages";
+import { OPEN_MESSAGE, SUBSCRIPTION_CHANGE_MESSAGE, pushRefFrom, withOpenParams, type OpenMessage, type PushData } from "../messages";
 
 /** The worker's own settings, set on self.EYZFlowPushSW before importScripts or as ?icon=&badge= on the worker URL. */
 export interface WorkerSettings {
@@ -133,7 +133,7 @@ function str(value: unknown): string | null {
 }
 
 /**
- * Reads the backend's Web Push payload, { title, body, image, data: { campaign_id, link } }. A payload that is not JSON
+ * Reads the backend's Web Push payload, { title, body, image, data: { campaign_id | journey_id + journey_step_id, link } }. A payload that is not JSON
  * becomes the body, so the browser still has something to show.
  */
 export function parsePushPayload(data: PushEventLike["data"], settings: WorkerSettings, scope: string): PushPayload {
@@ -175,8 +175,8 @@ export function handlePush(event: PushEventLike, scope: WorkerScope, settings: W
   if (payload.image) options.image = payload.image;
   if (settings.icon) options.icon = settings.icon;
   if (settings.badge) options.badge = settings.badge;
-  const campaign = str(payload.data.campaign_id);
-  if (campaign) options.tag = `eyzflow-${campaign}`;
+  const ref = pushRefFrom(payload.data);
+  if (ref) options.tag = "campaign_id" in ref ? `eyzflow-${ref.campaign_id}` : `eyzflow-${ref.journey_id}-${ref.journey_step_id}`;
   const shown = scope.registration.showNotification(payload.title, options);
   event.waitUntil(shown);
   return shown;
@@ -221,14 +221,26 @@ function sameOrigin(a: string, b: string): boolean {
  * the site's other open pages, so EYZFlowPush's onOpen runs there. A page of the site opened by the click is told when
  * it says it is ready (handleReady), so onOpen runs there too, also when no tab of the site was open before. A link
  * to another site is not kept: the worker cannot talk to that page, so only the site's open pages hear of the click.
+ * A page of the site that the click opens also gets the push's ids as eyz_push_campaign, or eyz_push_journey and
+ * eyz_push_step, in its address, so the library there reports the open even when the hand-over does not happen.
  */
 export function handleNotificationClick(event: NotificationClickLike, scope: WorkerScope, settings: WorkerSettings = {}): Promise<void> {
   event.notification.close();
   const data: PushData = event.notification.data && typeof event.notification.data === "object" ? (event.notification.data as PushData) : {};
   const link = str(data.link);
-  const message: OpenMessage = { type: OPEN_MESSAGE, campaignId: str(data.campaign_id), link, data };
+  const ref = pushRefFrom(data);
+  const message: OpenMessage = {
+    type: OPEN_MESSAGE,
+    campaignId: ref && "campaign_id" in ref ? ref.campaign_id : null,
+    journeyId: ref && "journey_id" in ref ? ref.journey_id : null,
+    journeyStepId: ref && "journey_step_id" in ref ? ref.journey_step_id : null,
+    link,
+    data,
+  };
   const root = scope.registration.scope;
   const target = settings.openLinks === false ? root : targetUrl(link, root);
+  // Only the site's own pages run the library; another site never gets the ids.
+  const opens = ref && sameOrigin(target, root) ? withOpenParams(target, ref) : target;
   const now = scope.now ?? Date.now;
 
   const done = (async () => {
@@ -243,8 +255,8 @@ export function handleNotificationClick(event: NotificationClickLike, scope: Wor
     } else {
       // Kept before the window opens, so a page that loads fast still finds it.
       const waits = !!scope.pending && sameOrigin(target, root);
-      if (waits) await scope.pending?.put({ message, target, at: now() }).catch(() => undefined);
-      const opened = await scope.clients.openWindow(target).catch(() => null);
+      if (waits) await scope.pending?.put({ message, target: opens, at: now() }).catch(() => undefined);
+      const opened = await scope.clients.openWindow(opens).catch(() => null);
       if (waits && opened) handedToNewPage = true;
       else if (waits) await scope.pending?.clear().catch(() => undefined);
     }

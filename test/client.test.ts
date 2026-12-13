@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEYZFlowPush } from "../src/index";
 import { EYZFlowPushClient, type EYZFlowPushOptions } from "../src/client";
 import { EYZFlowPushError } from "../src/errors";
-import { OPEN_MESSAGE, SUBSCRIPTION_CHANGE_MESSAGE } from "../src/messages";
+import { OPEN_MESSAGE, SUBSCRIPTION_CHANGE_MESSAGE, pushRefFrom, readOpenParams, withOpenParams } from "../src/messages";
 import { PROMPT_HOST_ID } from "../src/prompt";
 import { fakeBrowser } from "./fake-browser";
 import { json, mockFetch, type Call } from "./helpers";
@@ -46,6 +46,10 @@ function backend(options: { key?: string | null; status?: (call: Call) => Respon
     if (forced) return forced;
     const path = new URL(call.url).pathname;
     if (path.endsWith("/push-config")) return json(200, { web_push_public_key: state.key, fcm_enabled: false });
+    if (path.endsWith("/push-opens")) {
+      if (!call.headers.Authorization) return json(401, { code: "unauthorized", message: "Sign in." });
+      return new Response(null, { status: 204 });
+    }
     const row = rowOf(call.headers.Authorization);
     if (path.endsWith("/push-token/consent")) {
       if (!row.registered) return json(404, { code: "no_push_token", message: "Register one first." });
@@ -435,7 +439,13 @@ describe("notification clicks", () => {
     browser.post({ type: OPEN_MESSAGE, campaignId: "c-1", link: "https://shop.test/title/1", data: { campaign_id: "c-1", link: "https://shop.test/title/1" } });
     browser.post({ type: "something-else" });
     expect(onOpen).toHaveBeenCalledTimes(1);
-    expect(onOpen).toHaveBeenCalledWith({ campaignId: "c-1", link: "https://shop.test/title/1", data: { campaign_id: "c-1", link: "https://shop.test/title/1" } });
+    expect(onOpen).toHaveBeenCalledWith({
+      campaignId: "c-1",
+      journeyId: null,
+      journeyStepId: null,
+      link: "https://shop.test/title/1",
+      data: { campaign_id: "c-1", link: "https://shop.test/title/1" },
+    });
     client.destroy();
     browser.post({ type: OPEN_MESSAGE, campaignId: "c-2", link: null, data: {} });
     expect(onOpen).toHaveBeenCalledTimes(1);
@@ -450,7 +460,7 @@ describe("notification clicks", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(browser.worker.received).toEqual([{ type: "eyzflow-push:ready" }]);
     expect(onOpen).toHaveBeenCalledTimes(1);
-    expect(onOpen).toHaveBeenCalledWith({ campaignId: "c-9", link: "https://shop.test/t/9", data: open.data });
+    expect(onOpen).toHaveBeenCalledWith({ campaignId: "c-9", journeyId: null, journeyStepId: null, link: "https://shop.test/t/9", data: open.data });
     client.destroy();
   });
 
@@ -467,12 +477,214 @@ describe("notification clicks", () => {
   });
 });
 
+describe("opens and revenue", () => {
+  const opens = (calls: Call[]) => calls.filter((c) => c.url.endsWith("/push-opens"));
+  const DAY = 24 * 60 * 60 * 1000;
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("reports a campaign open once and gives onOpen the ids", async () => {
+    const onOpen = vi.fn();
+    const { client, browser, server } = setup({ onOpen });
+    await client.start();
+    const message = { type: OPEN_MESSAGE, campaignId: "c-1", journeyId: null, journeyStepId: null, link: null, data: { campaign_id: "c-1" } };
+    browser.post(message);
+    browser.post(message);
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    await settle();
+    expect(opens(server.calls)).toHaveLength(1);
+    expect(opens(server.calls)[0]).toMatchObject({ method: "POST", body: { campaign_id: "c-1" } });
+    expect(opens(server.calls)[0].headers).toMatchObject({ Authorization: "Bearer viewer-token", "x-device-id": "device-1" });
+    expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ campaignId: "c-1", journeyId: null, journeyStepId: null }));
+  });
+
+  it("reports a journey open with the journey body and gives onOpen journeyId and journeyStepId", async () => {
+    const onOpen = vi.fn();
+    const { client, browser, server } = setup({ onOpen });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: null, journeyId: "j-1", journeyStepId: "s-1", link: "/t/1", data: { journey_id: "j-1", journey_step_id: "s-1", link: "/t/1" } });
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    expect(opens(server.calls)[0].body).toEqual({ journey_id: "j-1", journey_step_id: "s-1" });
+    expect(onOpen).toHaveBeenCalledWith({ campaignId: null, journeyId: "j-1", journeyStepId: "s-1", link: "/t/1", data: { journey_id: "j-1", journey_step_id: "s-1", link: "/t/1" } });
+  });
+
+  it("reads the journey ids from the data when an older worker leaves them out of the message", async () => {
+    const onOpen = vi.fn();
+    const { client, browser, server } = setup({ onOpen });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: null, link: null, data: { journey_id: "j-2", journey_step_id: "s-2" } });
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ journeyId: "j-2", journeyStepId: "s-2" }));
+  });
+
+  it("makes no call when the push carries neither a campaign nor a whole journey step", async () => {
+    const onOpen = vi.fn();
+    const { client, browser, server } = setup({ onOpen });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: null, journeyId: null, journeyStepId: null, link: "/x", data: { link: "/x" } });
+    browser.post({ type: OPEN_MESSAGE, campaignId: null, link: null, data: { journey_id: "j-1" } });
+    await settle();
+    await client.sync();
+    await settle();
+    expect(onOpen).toHaveBeenCalledTimes(2);
+    expect(opens(server.calls)).toHaveLength(0);
+    expect(browser.storage.data["eyzflow.push.sf-1.opens"]).toBeUndefined();
+  });
+
+  it("keeps an open until a viewer signs in, then sends it once", async () => {
+    const { client, browser, server, signOut, setToken } = setup();
+    signOut();
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-3", link: null, data: { campaign_id: "c-3" } });
+    await settle();
+    expect(opens(server.calls)).toHaveLength(0);
+    expect(browser.storage.data["eyzflow.push.sf-1.opens"]).toContain("c-3");
+
+    // A sign-in that reloads the page: a new client on the same storage sends it from init.
+    browser.advance(DAY - 1000);
+    setToken("viewer-token");
+    const next = new EYZFlowPushClient(client.options, browser.env);
+    await next.start();
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    expect(opens(server.calls)[0].body).toEqual({ campaign_id: "c-3" });
+    await next.sync();
+    await settle();
+    expect(opens(server.calls)).toHaveLength(1);
+  });
+
+  it("sends a waiting open on sync() after a sign-in without a page load", async () => {
+    const { client, browser, server, signOut, setToken } = setup();
+    signOut();
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: null, link: null, data: { journey_id: "j-4", journey_step_id: "s-4" } });
+    await settle();
+    setToken("viewer-token");
+    await client.sync();
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    expect(opens(server.calls)[0].body).toEqual({ journey_id: "j-4", journey_step_id: "s-4" });
+  });
+
+  it("drops an open nobody signed in for within 24 hours", async () => {
+    const { client, browser, server, signOut, setToken } = setup();
+    signOut();
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-5", link: null, data: { campaign_id: "c-5" } });
+    await settle();
+    browser.advance(DAY + 1);
+    setToken("viewer-token");
+    await client.sync();
+    await settle();
+    expect(opens(server.calls)).toHaveLength(0);
+    expect(browser.storage.data["eyzflow.push.sf-1.opens"]).toBeUndefined();
+  });
+
+  it("tries a failed report once more, then drops it, and never throws", async () => {
+    const onError = vi.fn();
+    const { client, browser, server } = setup({ onError }, {}, { status: (call) => (call.url.endsWith("/push-opens") ? json(503, { message: "Busy" }) : null) });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-6", link: null, data: { campaign_id: "c-6" } });
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    await client.sync();
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(2));
+    await client.sync();
+    await settle();
+    expect(opens(server.calls)).toHaveLength(2);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ status: 503 }));
+    expect(browser.storage.data["eyzflow.push.sf-1.opens"]).toBeUndefined();
+  });
+
+  it("retries by itself once after a while", async () => {
+    vi.useFakeTimers();
+    let fail = true;
+    const { client, browser, server } = setup({}, {}, { status: (call) => (call.url.endsWith("/push-opens") && fail ? json(500, {}) : null) });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-8", link: null, data: { campaign_id: "c-8" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(opens(server.calls)).toHaveLength(1);
+    fail = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(opens(server.calls)).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(opens(server.calls)).toHaveLength(2);
+    client.destroy();
+  });
+
+  it("drops an open the backend refuses as wrong without a second try", async () => {
+    const { client, browser, server } = setup({ onError: () => undefined }, {}, { status: (call) => (call.url.endsWith("/push-opens") ? json(400, { code: "push_ref_required" }) : null) });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-7", link: null, data: { campaign_id: "c-7" } });
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    await client.sync();
+    await settle();
+    expect(opens(server.calls)).toHaveLength(1);
+  });
+
+  it("reports when an onOpen handler throws, and the open still goes out", async () => {
+    const { client, browser, server } = setup({ onOpen: () => { throw new Error("app bug"); }, onError: () => undefined });
+    await client.start();
+    browser.post({ type: OPEN_MESSAGE, campaignId: "c-9", link: null, data: { campaign_id: "c-9" } });
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+  });
+
+  it("reads the ids the worker put in the address, reports once and cleans the address bar", async () => {
+    window.history.replaceState({ page: 1 }, "", "/t/1?ref=mail&eyz_push_journey=j-7&eyz_push_step=s-7#play");
+    const { client, browser, server } = setup({}, { permission: "granted", controlled: true });
+    // The worker also hands the same click over: still one report.
+    browser.worker.pendingOpen = { type: OPEN_MESSAGE, campaignId: null, journeyId: "j-7", journeyStepId: "s-7", link: "/t/1", data: { journey_id: "j-7", journey_step_id: "s-7" } };
+    await client.start();
+    expect(window.location.pathname + window.location.search + window.location.hash).toBe("/t/1?ref=mail#play");
+    expect(window.history.state).toEqual({ page: 1 });
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    await settle();
+    expect(opens(server.calls)).toHaveLength(1);
+    expect(opens(server.calls)[0].body).toEqual({ journey_id: "j-7", journey_step_id: "s-7" });
+    client.destroy();
+  });
+
+  it("cleans the address while signed out and sends the open after sign-in", async () => {
+    window.history.replaceState(null, "", "/?eyz_push_campaign=c-10");
+    const { client, server, signOut, setToken } = setup();
+    signOut();
+    await client.start();
+    expect(window.location.search).toBe("");
+    await settle();
+    expect(opens(server.calls)).toHaveLength(0);
+    setToken("viewer-token");
+    await client.sync();
+    await vi.waitFor(() => expect(opens(server.calls)).toHaveLength(1));
+    expect(opens(server.calls)[0].body).toEqual({ campaign_id: "c-10" });
+  });
+});
+
+describe("open query parameters", () => {
+  it("round-trip through the address and leave the rest of it alone", () => {
+    const campaign = withOpenParams("https://shop.test/t/1?x=1#h", { campaign_id: "c-1" });
+    expect(campaign).toBe("https://shop.test/t/1?x=1&eyz_push_campaign=c-1#h");
+    expect(readOpenParams(campaign)).toEqual({ ref: { campaign_id: "c-1" }, found: true, url: "https://shop.test/t/1?x=1#h" });
+    const journey = withOpenParams("https://shop.test/", { journey_id: "j 1", journey_step_id: "s&1" });
+    expect(readOpenParams(journey)).toEqual({ ref: { journey_id: "j 1", journey_step_id: "s&1" }, found: true, url: "https://shop.test/" });
+    expect(readOpenParams("https://shop.test/a?b=1")).toEqual({ ref: null, found: false, url: "https://shop.test/a?b=1" });
+    expect(readOpenParams("https://shop.test/a?eyz_push_journey=j")).toEqual({ ref: null, found: true, url: "https://shop.test/a" });
+  });
+
+  it("pushRefFrom needs a campaign or a journey with its step", () => {
+    expect(pushRefFrom({ campaign_id: "c" })).toEqual({ campaign_id: "c" });
+    expect(pushRefFrom({ journey_id: "j", journey_step_id: "s" })).toEqual({ journey_id: "j", journey_step_id: "s" });
+    expect(pushRefFrom({ journey_id: "j" })).toBeNull();
+    expect(pushRefFrom({ campaign_id: "  " })).toBeNull();
+    expect(pushRefFrom(null)).toBeNull();
+  });
+});
+
 describe("EYZFlowPush", () => {
   it("needs init first and checks its options", async () => {
     const push = createEYZFlowPush(fakeBrowser().env);
     await expect(push.getState()).rejects.toMatchObject({ code: "not_initialized" });
     await expect(push.init({} as EYZFlowPushOptions)).rejects.toMatchObject({ code: "not_initialized" });
-    expect(push.version).toBe("0.1.0");
+    expect(push.version).toBe("0.2.0");
   });
 
   it("works end to end through the singleton API", async () => {

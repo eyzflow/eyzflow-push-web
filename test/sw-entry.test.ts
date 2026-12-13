@@ -62,7 +62,7 @@ describe("built service worker", () => {
     expect(showNotification).toHaveBeenCalledWith("Hi", expect.objectContaining({ body: "There", icon: "/i.png", data: { campaign_id: "c", link: "https://shop.test/t" } }));
     listeners.notificationclick[0]({ waitUntil, notification: { data: { campaign_id: "c", link: "https://shop.test/t" }, close: () => undefined } });
     await Promise.all(waits);
-    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t");
+    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t?eyz_push_campaign=c");
     expect(page.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "eyzflow-push:open", campaignId: "c" }));
   });
 
@@ -74,7 +74,7 @@ describe("built service worker", () => {
     const waitUntil = (p: Promise<unknown>) => waits.push(p);
     listeners.notificationclick[0]({ waitUntil, notification: { data: { campaign_id: "c-5", link: "/t/5" }, close: () => undefined } });
     await Promise.all(waits);
-    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/5");
+    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/5?eyz_push_campaign=c-5");
     expect(page.postMessage).not.toHaveBeenCalled();
 
     listeners.message[0]({ waitUntil, data: { type: "someone-else" }, source: opened });

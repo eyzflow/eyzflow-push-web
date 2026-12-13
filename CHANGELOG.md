@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 (2026-12-13)
+
+Opens and revenue.
+
+- Reports notification opens to the EYZFlow API (`POST push-opens`) with the viewer's access token and
+  `x-device-id`, so campaigns and journeys get revenue credit. Campaign pushes send `{ campaign_id }`, journey pushes
+  `{ journey_id, journey_step_id }`; a push with neither is not reported.
+- An open while nobody is signed in waits in storage until a viewer signs in (`init()` or `sync()`), for at most 24
+  hours. Each campaign or journey step is sent once. A failed report is tried once more, then dropped; failures never
+  break the page and go to `onError`.
+- `onOpen` also gets `journeyId` and `journeyStepId`, next to `campaignId`.
+- `eyzflow-push-sw.js`: a click that opens a page of the site adds `eyz_push_campaign`, or `eyz_push_journey` and
+  `eyz_push_step`, to its address (the link's own query and hash are kept); the library reads them, reports the open
+  and removes them from the address bar. Links to other sites get no ids. Journey pushes are tagged by journey and
+  step. Replace the worker on your site when you update.
+- `PushApiClient.reportOpen()`, `pushRefFrom`, `OPEN_QUERY_PARAMS` and `PENDING_OPEN_MAX_AGE_MS` are exported.
+- Script tag from jsDelivr at the `v0.2.0` tag; the GitHub release carries `eyzflow-push.min.js` and
+  `eyzflow-push-sw.js`. Not on npm yet.
+
 ## 0.1.0 (2026-12-12)
 
 First version.

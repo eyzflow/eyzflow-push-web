@@ -138,7 +138,14 @@ describe("notificationclick", () => {
     expect(event.waitUntil).toHaveBeenCalledTimes(1);
     expect(showing.focus).toHaveBeenCalled();
     expect(openWindow).not.toHaveBeenCalled();
-    const message = { type: OPEN_MESSAGE, campaignId: "c-1", link: "https://shop.test/t/1", data: { campaign_id: "c-1", link: "https://shop.test/t/1" } };
+    const message = {
+      type: OPEN_MESSAGE,
+      campaignId: "c-1",
+      journeyId: null,
+      journeyStepId: null,
+      link: "https://shop.test/t/1",
+      data: { campaign_id: "c-1", link: "https://shop.test/t/1" },
+    };
     expect(showing.postMessage).toHaveBeenCalledWith(message);
     expect(other.postMessage).toHaveBeenCalledWith(message);
     expect(foreign.postMessage).not.toHaveBeenCalled();
@@ -148,7 +155,7 @@ describe("notificationclick", () => {
     const open = client("https://shop.test/");
     const { scope, openWindow } = worker([open]);
     await handleNotificationClick(clickEvent({ campaign_id: "c-2", link: "https://shop.test/t/2" }), scope);
-    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/2");
+    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/2?eyz_push_campaign=c-2");
     expect(open.postMessage).toHaveBeenCalledWith(expect.objectContaining({ campaignId: "c-2" }));
   });
 
@@ -157,7 +164,7 @@ describe("notificationclick", () => {
     await handleNotificationClick(clickEvent({ campaign_id: "c", link: "" }), scope);
     await handleNotificationClick(clickEvent({ campaign_id: "c", link: "myapp://title/1" }), scope);
     await handleNotificationClick(clickEvent(null), scope);
-    expect(openWindow.mock.calls.map((c) => c[0])).toEqual([SCOPE, SCOPE, SCOPE]);
+    expect(openWindow.mock.calls.map((c) => c[0])).toEqual([`${SCOPE}?eyz_push_campaign=c`, `${SCOPE}?eyz_push_campaign=c`, SCOPE]);
   });
 
   it("with openLinks false only brings the site forward", async () => {
@@ -167,6 +174,45 @@ describe("notificationclick", () => {
     expect(openWindow).not.toHaveBeenCalled();
     expect(page.focus).toHaveBeenCalled();
     expect(page.postMessage).toHaveBeenCalledWith(expect.objectContaining({ link: "https://shop.test/t/9" }));
+  });
+
+  it("adds the journey ids to the page it opens, keeping the link's own query and hash", async () => {
+    const { scope, openWindow, opened } = worker([], { pending: true });
+    const data = { journey_id: "j-1", journey_step_id: "s-2", link: "/t/3?ref=mail#play" };
+    await handleNotificationClick(clickEvent(data), scope);
+    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/3?ref=mail&eyz_push_journey=j-1&eyz_push_step=s-2#play");
+    await handleReady(opened[0], scope);
+    expect(opened[0].postMessage).toHaveBeenCalledWith({
+      type: OPEN_MESSAGE,
+      campaignId: null,
+      journeyId: "j-1",
+      journeyStepId: "s-2",
+      link: "/t/3?ref=mail#play",
+      data,
+    });
+  });
+
+  it("still finds the tab showing the link, which has no ids in its address", async () => {
+    const showing = client("https://shop.test/t/4?ref=mail");
+    const { scope, openWindow } = worker([showing]);
+    await handleNotificationClick(clickEvent({ journey_id: "j-1", journey_step_id: "s-1", link: "https://shop.test/t/4?ref=mail" }), scope);
+    expect(openWindow).not.toHaveBeenCalled();
+    expect(showing.focus).toHaveBeenCalled();
+    expect(showing.postMessage).toHaveBeenCalledWith(expect.objectContaining({ journeyId: "j-1", journeyStepId: "s-1" }));
+  });
+
+  it("gives another site no ids, and adds none without a campaign or a whole journey step", async () => {
+    const { scope, openWindow } = worker();
+    await handleNotificationClick(clickEvent({ campaign_id: "c-1", link: "https://other.test/a?x=1" }), scope);
+    await handleNotificationClick(clickEvent({ journey_id: "j-1", link: "https://shop.test/t/1" }), scope);
+    await handleNotificationClick(clickEvent({ link: "https://shop.test/t/2" }), scope);
+    expect(openWindow.mock.calls.map((c) => c[0])).toEqual(["https://other.test/a?x=1", "https://shop.test/t/1", "https://shop.test/t/2"]);
+  });
+
+  it("tags a journey push by journey and step", async () => {
+    const { scope, showNotification } = worker();
+    await handlePush(pushEvent({ title: "T", body: "B", data: { journey_id: "j-1", journey_step_id: "s-1" } }), scope);
+    expect(showNotification.mock.calls[0][1]).toMatchObject({ tag: "eyzflow-j-1-s-1" });
   });
 
   it("targetUrl resolves relative links against the site", () => {
@@ -179,13 +225,13 @@ describe("notificationclick", () => {
 
 describe("a click that opens a new window", () => {
   const data = { campaign_id: "c-7", link: "https://shop.test/t/7" };
-  const message = { type: OPEN_MESSAGE, campaignId: "c-7", link: "https://shop.test/t/7", data };
+  const message = { type: OPEN_MESSAGE, campaignId: "c-7", journeyId: null, journeyStepId: null, link: "https://shop.test/t/7", data };
 
   it("keeps the click for the opened page and hands it over once when that page is ready", async () => {
     const other = client("https://shop.test/account");
     const { scope, openWindow, opened } = worker([other], { pending: true });
     await handleNotificationClick(clickEvent(data), scope);
-    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/7");
+    expect(openWindow).toHaveBeenCalledWith("https://shop.test/t/7?eyz_push_campaign=c-7");
     // Only the new page counts the click.
     expect(other.postMessage).not.toHaveBeenCalled();
     await handleReady(opened[0], scope);

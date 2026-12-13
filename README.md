@@ -9,6 +9,7 @@ worker that shows campaigns and handles clicks.
 - A soft prompt ("Get news and offers as notifications?") comes before the browser's own prompt.
 - Only signed-in viewers are registered. Anonymous visitors are never registered.
 - Sends the same `x-device-id` as the EYZFlow web player, so a device counts once.
+- Reports when a viewer opens a notification, so campaigns and journeys get revenue credit.
 - It never logs access tokens, subscription endpoints or keys.
 
 ## Requirements
@@ -25,13 +26,13 @@ worker that shows campaigns and handles clicks.
 With a script tag, which defines `window.EYZFlowPush`:
 
 ```html
-<script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.1.0/dist/eyzflow-push.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.2.0/dist/eyzflow-push.min.js"></script>
 ```
 
 From git, with npm (the `prepare` script builds `dist/` during the install):
 
 ```sh
-npm install github:eyzflow/eyzflow-push-web#v0.1.0
+npm install github:eyzflow/eyzflow-push-web#v0.2.0
 ```
 
 From npm: coming soon. `@eyzflow/push-web` is not on npm yet; use the script tag or the git install until it is.
@@ -42,10 +43,12 @@ The browser needs the service worker from your own origin, so it cannot come fro
 the root of your site, so it is served at `/eyzflow-push-sw.js`:
 
 - With the script tag: download `eyzflow-push-sw.js` from the
-  [v0.1.0 release](https://github.com/eyzflow/eyzflow-push-web/releases/tag/v0.1.0) and serve it from your site.
+  [v0.2.0 release](https://github.com/eyzflow/eyzflow-push-web/releases/tag/v0.2.0) and serve it from your site.
 - With npm: copy `node_modules/@eyzflow/push-web/dist/eyzflow-push-sw.js`.
 
-Use the worker from the same version as the library, and replace it when you update.
+Use the worker from the same version as the library, and replace it when you update. Coming from 0.1.0, replace
+`eyzflow-push-sw.js` too: the 0.2.0 worker is the one that puts the push's ids into the page a click opens (see
+[Opens and revenue](#opens-and-revenue)).
 
 If your site already has a service worker, do not register a second one at the same scope. Load this one into yours
 instead:
@@ -95,8 +98,8 @@ await EYZFlowPush.init({
   // The signed-in viewer's access token, or null. Called before each request, so it may refresh the token.
   accessToken: async () => (await auth.currentSession())?.accessToken ?? null,
   locale: "de",
-  onOpen: ({ campaignId, link }) => {
-    analytics.track("push_open", { campaignId });
+  onOpen: ({ campaignId, journeyId, journeyStepId, link }) => {
+    analytics.track("push_open", { campaignId, journeyId, journeyStepId });
   },
   onError: (error) => console.warn("Push:", error.code),
 });
@@ -169,7 +172,8 @@ When a viewer clicks a notification, the service worker:
 
 1. focuses a tab that already shows the notification's link, or else opens the link in a new window. A link that is
    not http(s), such as an app's own link, or no link at all, opens the site's start page;
-2. calls your `onOpen` with `{ campaignId, link, data }` in the page the click focused or opened. A page opened by the
+2. calls your `onOpen` with `{ campaignId, journeyId, journeyStepId, link, data }` in the page the click focused or
+   opened. A campaign push has `campaignId`; a journey push has `journeyId` and `journeyStepId`; the others are `null`. A page opened by the
    click gets it once it has called `init()`, also when no page of the site was open before. A click is handed over
    for up to 2 minutes.
 
@@ -186,6 +190,29 @@ onOpen: ({ link }) => {
 },
 ```
 
+## Opens and revenue
+
+Opens are reported automatically. When a viewer taps or clicks a notification, the library tells the EYZFlow API which
+campaign or journey step it came from (`POST /v1/content/storefront/{storefrontId}/push-opens`, with the viewer's
+access token and `x-device-id`). This is what gives campaigns and journeys revenue credit in EYZFlow. You do not need
+to call anything for it.
+
+- **Signed in:** the open is sent once, right away. Opening the same campaign or journey step again is not sent again.
+- **Signed out:** the open waits in `localStorage` until a viewer signs in on this site, then goes out from `init()`
+  or `sync()`. Call `sync()` after a sign-in without a page load, as for registration. An open nobody signs in for
+  within 24 hours is dropped.
+- **Failures** never break the page or the link: a report that fails is tried once more about 30 seconds later (or at
+  the next `init()` or `sync()`), then dropped. Errors go to `onError`.
+- **A click that opens a page:** the service worker cannot call the API itself, because it has no access token. It
+  opens your page with the push's ids added to the address, as `eyz_push_campaign`, or `eyz_push_journey` and
+  `eyz_push_step`, keeping the link's own query and hash. `init()` on that page reads them, sends the open, and takes
+  them out of the address bar again (`history.replaceState`). A tab that was already open is told by a message instead.
+- **Links to another site** do not get the ids. Such an open is reported only when a page of your site is open and
+  running `init()`. Use links to your own site to count every open.
+
+Only pushes from EYZFlow carry the ids: a campaign push has `campaign_id`, a journey push `journey_id` and
+`journey_step_id` in its data. A push with neither is not reported.
+
 ## API reference
 
 `EYZFlowPush` is the default export, also `window.EYZFlowPush` in the script-tag build. Every method returns a promise.
@@ -196,7 +223,7 @@ Errors are `EYZFlowPushError` with a `code` (see below).
 | `init(options)` | Sets the library up for one storefront and returns the state. Calling it again replaces the earlier setup. |
 | `enable({ marketingOptIn? })` | Asks the browser for permission, subscribes and registers. Call it from a click. |
 | `showPrompt({ force? })` | Shows the soft prompt when it makes sense. `force` ignores "Not now". Resolves whether it was shown. |
-| `sync({ force? })` | Registers the device when the subscription changed or the backend lacks it for the signed-in viewer. `force` always registers. |
+| `sync({ force? })` | Registers the device when the subscription changed or the backend lacks it for the signed-in viewer, and sends opens that waited for a sign-in. `force` always registers. |
 | `setConsent(boolean)` | Records the viewer's answer to news and offers. Registers first when needed. |
 | `getState()` | What the browser and the backend know now (below). |
 | `signOut()` | Removes this device's token for the viewer signing out. |
@@ -215,7 +242,7 @@ Errors are `EYZFlowPushError` with a `code` (see below).
 | `serviceWorkerScope` | `/` | |
 | `deviceId` | `localStorage["eyzflow.deviceId"]` | Your own device id. Otherwise the player's, or a new UUID that is stored. |
 | `locale` | the viewer's profile language | Language of the notifications, e.g. `"de"`. |
-| `onOpen` | | `({ campaignId, link, data }) => void`, see [Tap handling](#tap-handling). |
+| `onOpen` | | `({ campaignId, journeyId, journeyStepId, link, data }) => void`, see [Tap handling](#tap-handling). The open is reported by the library, see [Opens and revenue](#opens-and-revenue). |
 | `onError` | | Errors from background work (automatic sync, the prompt). Calls you make reject instead. |
 | `prompt` | `{}` | `false` turns the soft prompt off. Else `{ auto, delayMs, snoozeDays, asksConsent, position, texts, colors }`. |
 
@@ -239,8 +266,9 @@ does not retry), `permission_denied`, `permission_dismissed`, `subscribe_failed`
 `http`, and the API's own codes as they come: `push_not_configured`, `no_push_token`, `invalid_endpoint`,
 `unknown_push_service`, `invalid_subscription_keys`, `token_required`.
 
-Also exported for advanced use: `createEYZFlowPush`, `EYZFlowPushClient`, `PushApiClient`, `getDeviceId`,
-`detectSupport`, `isEYZFlowPushError` and the types.
+Also exported for advanced use: `createEYZFlowPush`, `EYZFlowPushClient`, `PushApiClient` (with `reportOpen`),
+`getDeviceId`, `detectSupport`, `isEYZFlowPushError`, `pushRefFrom`, `OPEN_QUERY_PARAMS`, `PENDING_OPEN_MAX_AGE_MS` and
+the types.
 
 ## Troubleshooting
 
