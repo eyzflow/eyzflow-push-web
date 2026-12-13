@@ -29,13 +29,17 @@ With a script tag, which defines `window.EYZFlowPush`:
 <script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.2.0/dist/eyzflow-push.min.js"></script>
 ```
 
-From git, with npm (the `prepare` script builds `dist/` during the install):
+From npm:
+
+```sh
+npm install @eyzflow/push-web
+```
+
+Or from git (the `prepare` script builds `dist/` during the install):
 
 ```sh
 npm install github:eyzflow/eyzflow-push-web#v0.2.0
 ```
-
-From npm: coming soon. `@eyzflow/push-web` is not on npm yet; use the script tag or the git install until it is.
 
 ### Serve the service worker
 

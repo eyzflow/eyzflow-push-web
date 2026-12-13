@@ -17,7 +17,7 @@ Opens and revenue.
   step. Replace the worker on your site when you update.
 - `PushApiClient.reportOpen()`, `pushRefFrom`, `OPEN_QUERY_PARAMS` and `PENDING_OPEN_MAX_AGE_MS` are exported.
 - Script tag from jsDelivr at the `v0.2.0` tag; the GitHub release carries `eyzflow-push.min.js` and
-  `eyzflow-push-sw.js`. Not on npm yet.
+  `eyzflow-push-sw.js`. On npm as `@eyzflow/push-web` 0.2.0.
 
 ## 0.1.0 (2026-12-12)
 
