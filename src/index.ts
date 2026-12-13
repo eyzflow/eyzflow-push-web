@@ -2,10 +2,10 @@ import { EYZFlowPushClient, type EYZFlowPushOptions, type EYZFlowPushState, type
 import { EYZFlowPushError } from "./errors";
 import { detectSupport, type SupportInfo } from "./support";
 
-export { EYZFlowPushClient, DEFAULT_SERVICE_WORKER_PATH, browserEnv } from "./client";
-export type { EYZFlowPushOptions, EYZFlowPushState, PushEnv } from "./client";
+export { EYZFlowPushClient, DEFAULT_SERVICE_WORKER_PATH, PROMPT_PREVIEW_PARAM, browserEnv } from "./client";
+export type { EYZFlowPushOptions, EYZFlowPushState, PushEnv, PromptRenderContext, PromptRenderResult } from "./client";
 export { PushApiClient, buildWebPushBody, DEFAULT_API_BASE_URL } from "./api";
-export type { PushConfig, ViewerPushState, RegisterWebPushBody, WebPushSubscriptionJSON, PushApiOptions, FetchLike } from "./api";
+export type { PushConfig, PromptPreview, ViewerPushState, RegisterWebPushBody, WebPushSubscriptionJSON, PushApiOptions, FetchLike } from "./api";
 export { EYZFlowPushError, isEYZFlowPushError } from "./errors";
 export type { EYZFlowPushErrorCode } from "./errors";
 export { getDeviceId, DEVICE_ID_KEY } from "./device-id";
@@ -14,12 +14,24 @@ export { base64UrlToUint8Array } from "./base64url";
 export { detectSupport } from "./support";
 export type { SupportInfo, UnsupportedReason } from "./support";
 export { DEFAULT_TEXTS, DEFAULT_COLORS } from "./prompt";
-export type { PromptOptions, PromptTexts, PromptColors } from "./prompt";
+export type { PromptOptions, PromptTexts, PromptColors, PromptPosition } from "./prompt";
+export { isSafePromptColor, resolvePrompt } from "./prompt-settings";
+export type {
+  PromptTrigger,
+  PromptStyle,
+  PromptBlock,
+  DashboardPrompt,
+  DashboardPromptColors,
+  PromptByPlatform,
+  ResolvedPrompt,
+} from "./prompt-settings";
+export { mountPromptPreview, PROMPT_PREVIEW_ATTRIBUTE } from "./preview";
+export type { PromptPreviewOptions } from "./preview";
 export type { PushOpenEvent, PushData, PushRef } from "./messages";
 export { OPEN_QUERY_PARAMS, pushRefFrom } from "./messages";
 export { PENDING_OPEN_MAX_AGE_MS } from "./opens";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 /** The public API, the same as window.EYZFlowPush in the script-tag build. */
 export interface EYZFlowPushApi {
@@ -30,6 +42,8 @@ export interface EYZFlowPushApi {
   enable(options?: { marketingOptIn?: boolean }): Promise<EYZFlowPushState>;
   /** Shows the soft prompt when it makes sense; resolves whether it was shown. */
   showPrompt(options?: { force?: boolean }): Promise<boolean>;
+  /** An app moment happened (e.g. "first_play"): shows the prompt when its trigger is that moment. */
+  promptMoment(name: string): Promise<boolean>;
   /** Registers this device when the subscription changed or the backend lacks it for the signed-in viewer; `force` always. */
   sync(options?: { force?: boolean }): Promise<EYZFlowPushState>;
   /** The viewer's answer to news and offers as notifications. */
@@ -70,6 +84,7 @@ export function createEYZFlowPush(env?: PushEnv): EYZFlowPushApi {
     },
     enable: (options) => call((c) => c.enable(options)),
     showPrompt: (options) => call((c) => c.showPrompt(options)),
+    promptMoment: (name) => call((c) => c.promptMoment(name)),
     sync: (options) => call((c) => c.sync(options)),
     setConsent: (value) => call((c) => c.setConsent(value)),
     getState: () => call((c) => c.getState()),
