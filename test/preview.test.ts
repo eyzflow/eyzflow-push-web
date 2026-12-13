@@ -37,6 +37,8 @@ describe("mountPromptPreview", () => {
     expect(css).toContain("min(360px, calc(100% - 32px))");
     expect(css).not.toContain("100vw");
     expect(css).not.toContain("position: fixed");
+    // The panel's high z-index stays inside the preview instead of rising over the settings page.
+    expect(css).toMatch(/:host \{[^}]*isolation: isolate;/);
   });
 
   it("shows the chosen theme's palette, from dashboard colour keys, dropping unsafe ones", () => {

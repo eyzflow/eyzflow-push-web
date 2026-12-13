@@ -118,7 +118,7 @@ export function promptCss(colors: PromptColors, position: PromptPosition, layout
   const vertical = position.startsWith("top") ? "top" : "bottom";
   const horizontal = position.endsWith("left") ? "left: 16px;" : position.endsWith("right") ? "right: 16px;" : `left: 50%; margin-left: calc(min(360px, ${span} - 32px) / -2);`;
   const offset = vertical === "top" ? "-16px" : "16px";
-  const host = page ? ":host { all: initial; }" : ":host { all: initial; position: absolute; inset: 0; display: block; overflow: hidden; pointer-events: none; }";
+  const host = page ? ":host { all: initial; }" : ":host { all: initial; position: absolute; inset: 0; display: block; overflow: hidden; pointer-events: none; isolation: isolate; z-index: 0; }";
   const dark = layout.theme === "dark";
   const auto = layout.theme === "auto";
   return `
