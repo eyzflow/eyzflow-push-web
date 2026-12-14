@@ -437,6 +437,86 @@ describe("soft prompt", () => {
   });
 });
 
+describe("permission changed by hand", () => {
+  const allowButton = () => document.getElementById(PROMPT_HOST_ID)?.shadowRoot?.querySelector(".allow") as HTMLButtonElement;
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  it("registers when the viewer allows in the site settings after Chrome's quiet prompt, keeping the popup's consent", async () => {
+    const { client, browser, server } = setup({ prompt: { auto: false } }, { answer: "default" });
+    await client.start();
+    await client.showPrompt();
+    allowButton().click();
+    expect(browser.notification.requestPermission).toHaveBeenCalledTimes(1);
+    await tick();
+    expect(puts(server.calls)).toHaveLength(0);
+    browser.setPermissionByHand("granted");
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    expect(puts(server.calls)[0].body).toMatchObject({ marketing_opt_in: true });
+    client.destroy();
+  });
+
+  it("registers without a consent answer when the prompt never asked", async () => {
+    const { client, browser, server } = setup();
+    await client.start();
+    browser.setPermissionByHand("granted");
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    expect("marketing_opt_in" in (puts(server.calls)[0].body as object)).toBe(false);
+    client.destroy();
+  });
+
+  it("notices the change when the viewer comes back to the tab, without the Permissions API", async () => {
+    const { client, browser, server } = setup();
+    (browser.env.navigator as unknown as { permissions?: unknown }).permissions = undefined;
+    await client.start();
+    browser.notification.permission = "granted";
+    window.dispatchEvent(new Event("focus"));
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    client.destroy();
+  });
+
+  it("closes the popup when the viewer blocks by hand, and registers nothing", async () => {
+    const { client, browser, server } = setup({ prompt: { auto: false } });
+    await client.start();
+    await client.showPrompt();
+    browser.setPermissionByHand("denied");
+    await vi.waitFor(() => expect(document.getElementById(PROMPT_HOST_ID)).toBeNull());
+    expect(puts(server.calls)).toHaveLength(0);
+    client.destroy();
+  });
+
+  it("waits for a sign-in when nobody is signed in", async () => {
+    const { client, browser, server, signOut } = setup();
+    signOut();
+    await client.start();
+    browser.setPermissionByHand("granted");
+    await tick();
+    expect(puts(server.calls)).toHaveLength(0);
+    client.destroy();
+  });
+
+  it("registers once for an ordinary Allow, even when the tab is focused again", async () => {
+    const { client, server } = setup({ prompt: { auto: false } });
+    await client.start();
+    await client.showPrompt();
+    allowButton().click();
+    await vi.waitFor(() => expect(puts(server.calls)).toHaveLength(1));
+    window.dispatchEvent(new Event("focus"));
+    await tick();
+    expect(puts(server.calls)).toHaveLength(1);
+    client.destroy();
+  });
+
+  it("stops watching after destroy", async () => {
+    const { client, browser, server } = setup();
+    await client.start();
+    client.destroy();
+    browser.setPermissionByHand("granted");
+    window.dispatchEvent(new Event("focus"));
+    await tick();
+    expect(puts(server.calls)).toHaveLength(0);
+  });
+});
+
 const DAY = 24 * 60 * 60 * 1000;
 const hostOf = () => document.getElementById(PROMPT_HOST_ID);
 const promptButton = (name: "allow" | "later") => hostOf()?.shadowRoot?.querySelector(`.${name}`) as HTMLButtonElement;
@@ -950,7 +1030,7 @@ describe("EYZFlowPush", () => {
     const push = createEYZFlowPush(fakeBrowser().env);
     await expect(push.getState()).rejects.toMatchObject({ code: "not_initialized" });
     await expect(push.init({} as EYZFlowPushOptions)).rejects.toMatchObject({ code: "not_initialized" });
-    expect(push.version).toBe("0.3.0");
+    expect(push.version).toBe("0.3.1");
   });
 
   it("works end to end through the singleton API", async () => {

@@ -26,7 +26,7 @@ worker that shows campaigns and handles clicks.
 With a script tag, which defines `window.EYZFlowPush`:
 
 ```html
-<script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.3.0/dist/eyzflow-push.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/eyzflow/eyzflow-push-web@v0.3.1/dist/eyzflow-push.min.js"></script>
 ```
 
 From npm:
@@ -38,7 +38,7 @@ npm install @eyzflow/push-web
 Or from git (the `prepare` script builds `dist/` during the install):
 
 ```sh
-npm install github:eyzflow/eyzflow-push-web#v0.3.0
+npm install github:eyzflow/eyzflow-push-web#v0.3.1
 ```
 
 ### Serve the service worker
@@ -47,12 +47,12 @@ The browser needs the service worker from your own origin, so it cannot come fro
 the root of your site, so it is served at `/eyzflow-push-sw.js`:
 
 - With the script tag: download `eyzflow-push-sw.js` from the
-  [v0.3.0 release](https://github.com/eyzflow/eyzflow-push-web/releases/tag/v0.3.0) and serve it from your site.
+  [v0.3.1 release](https://github.com/eyzflow/eyzflow-push-web/releases/tag/v0.3.1) and serve it from your site.
 - With npm: copy `node_modules/@eyzflow/push-web/dist/eyzflow-push-sw.js`.
 
 Use the worker from the same version as the library, and replace it when you update. Coming from 0.1.0, replace
 `eyzflow-push-sw.js` too: since 0.2.0 the worker puts the push's ids into the page a click opens (see
-[Opens and revenue](#opens-and-revenue)). The 0.3.0 worker is the same as 0.2.0.
+[Opens and revenue](#opens-and-revenue)). The 0.3.x worker is the same as 0.2.0.
 
 If your site already has a service worker, do not register a second one at the same scope. Load this one into yours
 instead:

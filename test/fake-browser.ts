@@ -86,11 +86,15 @@ export function fakeBrowser(options: { permission?: NotificationPermission; answ
       return notification.permission;
     }),
   };
+  /** The Permissions API's status for "notifications": `change` fires when the viewer changes it in site settings. */
+  const permissionStatus = new EventTarget() as EventTarget & { state: PermissionState };
+  Object.defineProperty(permissionStatus, "state", { get: () => (notification.permission === "default" ? "prompt" : notification.permission) });
+  const permissions = { query: vi.fn(async () => permissionStatus) };
   const storage = memoryStore({ "eyzflow.deviceId": "device-1" });
   let now = Date.UTC(2026, 0, 1);
   const env: PushEnv = {
     window,
-    navigator: { serviceWorker } as unknown as Navigator,
+    navigator: { serviceWorker, permissions } as unknown as Navigator,
     Notification: notification,
     storage,
     now: () => now,
@@ -108,6 +112,12 @@ export function fakeBrowser(options: { permission?: NotificationPermission; answ
     },
     worker,
     post,
+    permissions,
+    /** The viewer changes the permission in the browser's site settings. */
+    setPermissionByHand: (value: NotificationPermission) => {
+      notification.permission = value;
+      permissionStatus.dispatchEvent(new Event("change"));
+    },
     preRegister: () => {
       registered = true;
     },
