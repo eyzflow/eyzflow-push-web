@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 (2026-12-14)
+
+- Registers as soon as the viewer allows notifications outside our prompt: after Chrome's quiet prompt (the bell in
+  the address bar) or in the browser's site settings. Before, nothing was registered until the next page load. The
+  change is seen through the Permissions API, and when the viewer comes back to the tab for browsers without it.
+- An "Allow also means yes to news and offers" answer from the popup is kept for that later allow on the same page.
+- Blocking notifications by hand closes the popup. Nothing changes for an ordinary Allow, and the worker is unchanged.
+
 ## 0.3.0 (2026-12-13)
 
 Prompt settings from the dashboard, custom blocks and preview.

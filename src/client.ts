@@ -140,6 +140,12 @@ export class EYZFlowPushClient {
   private previewing = false;
   private destroyed = false;
   private lastState: ViewerPushState | null = null;
+  /** The permission last seen, to notice when the viewer changes it in the browser's own site settings. */
+  private seenPermission: NotificationPermission | "unsupported" = "default";
+  /** enable() is waiting for the browser's answer: it registers itself, so a change seen meanwhile is its own. */
+  private enabling = false;
+  /** The consent answer of an enable() the browser didn't grant, kept for an allow given by hand later on this page. */
+  private pendingConsent: boolean | undefined = undefined;
   private queue: Promise<void> = Promise.resolve();
   private readonly removeListeners: Array<() => void> = [];
   private readonly opens: OpenReporter;
@@ -181,6 +187,7 @@ export class EYZFlowPushClient {
     if (previewToken) void this.startPreview(previewToken).catch((error) => this.report(error));
     if (this.support.supported) {
       this.listen();
+      this.watchPermission();
       if (this.permission() === "granted") await this.sync().catch((error) => this.report(error));
       else if (!previewToken) void this.planPrompt().catch((error) => this.report(error));
     }
@@ -211,11 +218,23 @@ export class EYZFlowPushClient {
     }
     // Nothing may be awaited before this call, or the browser no longer sees the user's click.
     const asked = this.requestPermission();
+    this.enabling = true;
     this.cancelPrompt();
     return (async () => {
-      const permission = await asked;
-      if (permission === "denied") throw new EYZFlowPushError("permission_denied", "The viewer blocked notifications.");
-      if (permission !== "granted") throw new EYZFlowPushError("permission_dismissed", "The viewer closed the browser prompt.");
+      let permission: NotificationPermission;
+      try {
+        permission = await asked;
+      } finally {
+        this.enabling = false;
+        this.seenPermission = this.permission();
+      }
+      if (permission !== "granted") {
+        // Chrome's quiet prompt (the bell in the address bar) or the site settings may still allow it later.
+        this.pendingConsent = options.marketingOptIn;
+        if (permission === "denied") throw new EYZFlowPushError("permission_denied", "The viewer blocked notifications.");
+        throw new EYZFlowPushError("permission_dismissed", "The viewer closed the browser prompt.");
+      }
+      this.pendingConsent = undefined;
       await this.subscribeAndRegister({ force: true, marketingOptIn: options.marketingOptIn });
       return this.getState();
     })();
@@ -483,6 +502,53 @@ export class EYZFlowPushClient {
       if (done) runCleanup();
     }
     return true;
+  }
+
+  /**
+   * Notices a permission the viewer changed outside our prompt (Chrome's quiet prompt, the site settings) and
+   * registers at once when it became granted, with no reload. The Permissions API tells most browsers' changes;
+   * coming back to the tab catches the rest.
+   */
+  private watchPermission(): void {
+    this.seenPermission = this.permission();
+    const check = () => {
+      void this.permissionMaybeChanged().catch((error) => this.report(error));
+    };
+    const permissions = this.env.navigator?.permissions;
+    if (permissions && typeof permissions.query === "function") {
+      permissions.query({ name: "notifications" }).then(
+        (status) => {
+          if (this.destroyed || typeof status?.addEventListener !== "function") return;
+          status.addEventListener("change", check);
+          this.removeListeners.push(() => status.removeEventListener("change", check));
+        },
+        () => undefined,
+      );
+    }
+    const w = this.env.window;
+    if (w && typeof w.addEventListener === "function") {
+      w.addEventListener("focus", check);
+      this.removeListeners.push(() => w.removeEventListener("focus", check));
+      const doc = w.document;
+      if (doc) {
+        doc.addEventListener("visibilitychange", check);
+        this.removeListeners.push(() => doc.removeEventListener("visibilitychange", check));
+      }
+    }
+  }
+
+  private async permissionMaybeChanged(): Promise<void> {
+    if (this.destroyed || this.enabling) return;
+    const permission = this.permission();
+    if (permission === this.seenPermission) return;
+    this.seenPermission = permission;
+    if (permission === "default" || permission === "unsupported") return;
+    // Answered elsewhere: our popup has nothing left to ask. A preview stays, it never asks.
+    if (!this.previewing) this.cancelPrompt();
+    if (permission !== "granted" || !(await this.api.hasAccessToken())) return;
+    const marketingOptIn = this.pendingConsent;
+    this.pendingConsent = undefined;
+    await this.subscribeAndRegister({ force: true, marketingOptIn });
   }
 
   private cancelPrompt(): void {
